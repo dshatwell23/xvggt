@@ -1,6 +1,6 @@
 # X-VGGT
 
-X-VGGT jointly processes ground photos and one satellite crop to reconstruct the ground scene and predict its alignment to the crop. This checkout implements the original direct-regression model and its historical Metropolis replay. The [implementation plan](.codex/implementation/IMPLEMENTATION_PLAN.md) describes the remaining training and evaluation work.
+X-VGGT jointly processes ground photos and one satellite crop to reconstruct the ground scene and predict its alignment to the crop. This checkout implements the original direct-regression model, the public KITTI and Metropolis evaluator, and the historical Metropolis replay. The [implementation plan](.codex/implementation/IMPLEMENTATION_PLAN.md) describes the remaining training and evaluation work.
 
 ## Install and test
 
@@ -18,6 +18,8 @@ XVGGT_LEGACY_ROOT=../CrossView3D/vggt python -m unittest discover -s tests -v
 ```
 
 The CPU tests use reduced synthetic weights and a small image size to run both implementations end to end. A separate check compares the full production parameter names and shapes without allocating their storage.
+
+Install with `python -m pip install -e '.[eval]'` to run the public evaluator and its CPU tests.
 
 ## Forward pass
 
@@ -77,6 +79,34 @@ python3 tools/parity/evaluate_metropolis.py compare \
   --archive-dir ../CrossView3D/results/eval_xvggt_v2/metropolis \
   --report runs/parity/metropolis-stage2/comparison.json
 ```
+
+## Public KITTI and Metropolis evaluation
+
+Activate the fresh `xvggt` environment. The evaluator packages the byte-verified frozen manifests, each with 1,024 ordered 16-view examples and the stored satellite source and crop. The dataset roots supply native RGB, depth, poses, and tiles. SatKITTI uses `sequences/test`, `raw/data`, `depth/data_depth_annotated`, and `sat/data`. Metropolis uses `metadata/val` and the paths referenced in that metadata for the frozen `test_full` examples.
+
+On CRCV, run these commands in a single-GPU allocation. Replace `checkpoint` with the weights to evaluate. Omit `--limit` for a complete benchmark.
+
+```sh
+cd ~/xvggt
+conda activate xvggt
+python -m pip install -e '.[eval]'
+
+checkpoint=/home/da625117/CrossView3D/results/xvggt_v2_2gpu_aerialmd_satkitti/ckpts/checkpoint.pt
+
+python -m xvggt.evaluate --dataset satkitti \
+  --dataset-root /home/da625117/datasets/kitti_temp \
+  --checkpoint "$checkpoint" --output-dir runs/public/smoke/satkitti --limit 1
+
+python -m xvggt.evaluate --dataset metropolis \
+  --dataset-root /home/da625117/datasets/MapillaryMetropolis/processed \
+  --checkpoint "$checkpoint" --output-dir runs/public/smoke/metropolis --limit 1
+```
+
+Each command writes `metrics.csv` and `summary.json`. Use a new output directory for each run. The summary records whether the benchmark is complete, the manifest and checkpoint hashes, the inference precision, and the metric coverage.
+
+The `xvggt-public-v1` protocol uses deterministic 518 px VGGT-compatible ground preprocessing and the stored north-up crop. Camera localization uses the annotated map positions. Heading uses the projected forward rays. Dense scoring uses valid depth pixels whose analytical targets are within the outer pixel centres of the satellite crop. Predicted locations outside the crop incur their full distance. Dataset means weight each sequence equally among those with a defined metric.
+
+Local reconstruction uses proper Sim(3) alignment, all relative rotation pairs, and signed translation direction for pairs with at least 1 cm annotated horizontal separation. The pose AUC integrates the accuracy curve at 5°, 10°, 15°, and 30° starting from zero at 0°. Joint accuracy takes the minimum of rotation and translation accuracy when both are defined. Rotation-only sequences contribute the rotation curve to joint AUC. The summary leaves undefined metrics as `null` and reports their coverage.
 
 ## Upstream components
 

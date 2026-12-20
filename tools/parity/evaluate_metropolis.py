@@ -180,7 +180,9 @@ def compare(args):
     archived_rows, archived_summary, archived_metrics = read_results(args.archive_dir)
     if metrics != archived_metrics:
         raise ValueError(f"CSV metric columns differ: {sorted(metrics ^ archived_metrics)}.")
-    for actual, archived in zip(rows, archived_rows, strict=True):
+    # read_results has already checked both ordered 1,024-row selections.
+    row_pairs = list(zip(rows, archived_rows))
+    for actual, archived in row_pairs:
         if any(actual[key] != archived[key] for key in IDENTITY_FIELDS):
             raise ValueError(f"Row identity differs for sequence {actual['seq_index']}.")
 
@@ -188,7 +190,7 @@ def compare(args):
     different_indices = set()
     for metric in sorted(metrics):
         differences, different, nonfinite = [], 0, 0
-        for actual, archived in zip(rows, archived_rows, strict=True):
+        for actual, archived in row_pairs:
             value, reference = float(actual[metric]), float(archived[metric])
             index = int(actual["seq_index"])
             if not equal_metric(value, reference):

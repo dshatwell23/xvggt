@@ -30,12 +30,7 @@ class GeoTransform:
 
 def project_to_satellite(points: Tensor, transform: GeoTransform) -> Tensor:
     """Project camera-0 points `[B,...,3]` into unclipped y-up satellite UVs."""
-    up = _normalize(transform.gravity)
-    ref_x = up.new_tensor((1.0, 0.0, 0.0))
-    ref_y = up.new_tensor((0.0, 1.0, 0.0))
-    horizontal_x = ref_x - (ref_x * up).sum(dim=-1, keepdim=True) * up
-    horizontal_y = ref_y - (ref_y * up).sum(dim=-1, keepdim=True) * up
-    base_x = _normalize(torch.where(horizontal_x.norm(dim=-1, keepdim=True) < 1e-3, horizontal_y, horizontal_x))
+    up, base_x = gravity_aligned_reference(transform.gravity)
     cosine, sine = transform.yaw[:, :1], transform.yaw[:, 1:]
     axis_x = _normalize(base_x * cosine + torch.cross(up, base_x, dim=-1) * sine)
     axis_y = _normalize(torch.cross(up, axis_x, dim=-1))
@@ -46,6 +41,17 @@ def project_to_satellite(points: Tensor, transform: GeoTransform) -> Tensor:
     scale = transform.log_scale.exp().to(dtype=plane.dtype)
     uv = plane * scale[:, None, :] + transform.translation[:, None, :]
     return uv.reshape(*points.shape[:-1], 2)
+
+
+def gravity_aligned_reference(gravity: Tensor) -> tuple[Tensor, Tensor]:
+    """Return the legacy projector's up direction and zero-yaw horizontal axis."""
+    up = _normalize(gravity)
+    ref_x = up.new_tensor((1.0, 0.0, 0.0))
+    ref_y = up.new_tensor((0.0, 1.0, 0.0))
+    horizontal_x = ref_x - (ref_x * up).sum(dim=-1, keepdim=True) * up
+    horizontal_y = ref_y - (ref_y * up).sum(dim=-1, keepdim=True) * up
+    base_x = _normalize(torch.where(horizontal_x.norm(dim=-1, keepdim=True) < 1e-3, horizontal_y, horizontal_x))
+    return up, base_x
 
 
 def _normalize(direction: Tensor) -> Tensor:

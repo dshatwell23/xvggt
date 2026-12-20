@@ -1,0 +1,51 @@
+"""Deterministic XView3R/VGGT preprocessing for calibrated RGB and depth."""
+
+import cv2
+import numpy as np
+from PIL import Image
+
+
+def preprocess_ground_view(
+    rgb: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray, target_hw: tuple[int, int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Crop and resize aligned RGB, camera-Z depth, and OpenCV intrinsics."""
+    if rgb.shape != (*depth.shape, 3) or depth.ndim != 2 or intrinsics.shape != (3, 3):
+        raise ValueError("Ground RGB, depth, and intrinsics have incompatible shapes.")
+    intrinsics = intrinsics.astype(np.float32, copy=True)
+    if not np.isfinite(intrinsics).all() or min(intrinsics[0, 0], intrinsics[1, 1]) <= 0:
+        raise ValueError("Ground intrinsics must be finite with positive focal lengths.")
+
+    # First take the largest even, principal-point-centred crop in the source image.
+    source_hw = np.asarray(depth.shape)
+    principal_yx = intrinsics[[1, 0], 2].astype(np.float64)
+    half_hw = np.floor(np.minimum(principal_yx, source_hw - principal_yx)).astype(int)
+    if np.any(half_hw <= 0):
+        raise ValueError("Ground principal point leaves an empty source crop.")
+    top, left = np.floor(principal_yx).astype(int) - half_hw
+    height, width = 2 * half_hw
+    rgb = rgb[top:top + height, left:left + width]
+    depth = depth[top:top + height, left:left + width]
+    intrinsics[0, 2] -= left
+    intrinsics[1, 2] -= top
+
+    # VGGT resizes to cover the target plus a four-pixel safety margin.
+    scale = np.max((np.asarray(target_hw) + 4) / (height, width))
+    resized_wh = tuple(np.floor(np.asarray((width, height)) * scale).astype(int))
+    resampling = Image.Resampling.LANCZOS if scale < 1.0 else Image.Resampling.BICUBIC
+    rgb = np.asarray(Image.fromarray(rgb).resize(resized_wh, resample=resampling))
+    depth = cv2.resize(depth, resized_wh, interpolation=cv2.INTER_NEAREST)
+    intrinsics[:2, 2] += 0.5
+    intrinsics[:2] *= np.max(np.asarray(depth.shape) / (height, width))
+    intrinsics[:2, 2] -= 0.5
+
+    # Extract the strict target around the resized principal point. Zero depth
+    # in any padded pixels keeps padding out of geometric supervision.
+    principal_yx = intrinsics[[1, 0], 2].astype(np.float64)
+    top, left = (np.floor(principal_yx) - np.floor(np.minimum(np.asarray(target_hw) / 2, principal_yx))).astype(int)
+    target_h, target_w = target_hw
+    rgb = rgb[top:top + target_h, left:left + target_w]
+    depth = depth[top:top + target_h, left:left + target_w]
+    intrinsics[0, 2] -= left
+    intrinsics[1, 2] -= top
+    pad = ((0, target_h - depth.shape[0]), (0, target_w - depth.shape[1]))
+    return np.pad(rgb, (*pad, (0, 0))), np.pad(depth, pad), intrinsics

@@ -10,8 +10,12 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "torch>=2.4"]
 
+[project.optional-dependencies]
+eval = ["Pillow>=9.1", "opencv-python-headless==4.11.0.86", "PyYAML>=6"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
+"xvggt" = ["benchmarks/*.yaml"]
 "xvggt.model._vggt" = ["LICENSE*.txt"]
