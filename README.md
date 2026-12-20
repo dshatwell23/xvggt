@@ -166,11 +166,32 @@ python -m xvggt.train "${train_args[@]}" --output-dir runs/train/a100-smoke \
 python -m xvggt.train "${train_args[@]}" --output-dir runs/train/a100-smoke --resume
 ```
 
-For a four-GPU allocation on one node, use `torchrun --standalone --nproc-per-node=4 -m xvggt.train` in both commands and choose a fresh output directory. For capacity probes, run separate smokes with `--views 16`, `--views 24`, or `--views 32`. Each smoke defaults to one scene per rank. Use `--max-scenes-per-rank 2 --views 16` to also measure the two-scene case. Compare updates 5 and 6, when all LR groups are active. `steps.jsonl` records scene throughput and each rank's ground and joint image counts, dataset counts, and peak allocated and reserved GPU memory.
-
 The reference schedule uses 20 epochs of 4,000 updates, BF16 autocast on CUDA, AdamW with weight decay `0.05`, and a separate L2 gradient cap of `1.0` for the aggregator and each of the three heads. All ranks take one optimizer step on the mean of the rank-local objectives. The seeded sampler uses one shared view count per update. The reference batch size per rank is `floor(32 / ground_views)` before an optional scene cap, and each scene adds one satellite image. The six-update smoke uses a compressed schedule and validates one saved sequence per dataset.
 
 The run directory holds `run.json`, `steps.jsonl`, the latest `resume.pt`, and per-epoch validation reports and `model.pt` weights under `epochs/`. `resume.pt` records the completed update count, next global request, optimizer moments, and each rank's RNG state. `--checkpoint-every` defaults to 1,000 updates, with additional saves at epoch boundaries and a requested stop. For resume, use the same dataset, sampling, precision, and rank settings. `best.json` points to the earliest lowest score among complete validation passes. `final.json` points to the last epoch's weights. Smoke validation leaves model selection unset.
+
+## Training capacity on one A100
+
+Run the capacity probe inside one A100 allocation. Each case starts a fresh process and runs six BF16 optimizer updates with all learning-rate groups active at 518 px. Each process writes a small `profile.json`. A CUDA out-of-memory result is recorded as `oom` so the next configuration can run.
+
+```sh
+cd ~/xvggt
+conda activate xvggt
+
+probe_args=(
+  --megadepth-root /home/da625117/datasets/aerialmd
+  --kitti-root /home/da625117/datasets/kitti_temp
+  --base-checkpoint /home/da625117/CrossView3D/checkpoints/vggt_1B_commercial.pt
+)
+probe() {
+  python -m xvggt.profile_training "${probe_args[@]}" --views "$1" --scenes "$2" \
+    --output-dir "runs/train/a100-capacity/v${1}-b${2}"
+}
+
+probe 16 1 && probe 16 2 && probe 24 1 && probe 32 1 && probe 4 8
+```
+
+`v16-b2` checks the 32-ground-image budget at 16 views. `v4-b8` checks the 40 joint images produced at the low end of that same budget. The reports include per-step memory peaks, the mix of dataset scenes, and median update time after two warmup updates. The fixed-batch time projection covers 80,000 updates at that measured configuration. Validation, checkpoint I/O, and multi-GPU communication contribute separate costs.
 
 ## Fixed checkpoint validation
 
