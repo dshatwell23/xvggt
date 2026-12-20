@@ -1,7 +1,7 @@
 """Evaluate X-VGGT on one frozen 1,024-sequence public benchmark."""
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import csv
 from hashlib import sha256
 import json
@@ -10,11 +10,11 @@ from statistics import mean
 
 import torch
 
-from .datasets import load_episode
+from .datasets import EvaluationSample, load_episode
 from .manifest import BENCHMARK_SIZE, MANIFEST_HASHES, Episode, load_benchmark
 from .metrics import MIN_TRANSLATION_BASELINE_M, POSE_THRESHOLDS_DEG, score_episode
 from .model.checkpoints import load_trained_weights
-from .model.network import XVGGT
+from .model.network import XVGGT, XVGGTOutput
 
 
 PROTOCOL = "xvggt-public-v1"
@@ -24,6 +24,7 @@ COUNT_FIELDS = (
     "dense_eligible_pixel_count", "dense_prediction_outside_count", "relative_rotation_pair_count",
     "relative_translation_pair_count", "relative_translation_excluded_pair_count", "reconstruction_rotation_only_count",
 )
+EpisodeObserver = Callable[[Episode, EvaluationSample, XVGGTOutput, dict], None]
 
 
 def _summarize(rows: list[dict]) -> dict:
@@ -53,8 +54,9 @@ def _file_sha256(path: Path) -> str:
 @torch.inference_mode()
 def evaluate_episodes(
     model: XVGGT, episodes: Sequence[Episode], roots: Mapping[str, Path], *, device: torch.device | str,
+    on_episode: EpisodeObserver | None = None,
 ) -> list[dict]:
-    """Score fixed episodes with a model already on the requested device."""
+    """Score fixed episodes and optionally consume each prediction before releasing it."""
     device_type = torch.device(device).type
     modes = [(module, module.training) for module in model.modules()]
     rows = []
@@ -68,6 +70,8 @@ def evaluate_episodes(
                     output = model(sample.ground.to(device), sample.satellite.to(device))
                 with torch.autocast(device_type, enabled=False):
                     metrics = score_episode(output, sample, episode.crop)
+                if on_episode is not None:
+                    on_episode(episode, sample, output, metrics)
             except Exception as exc:
                 raise RuntimeError(f"{dataset} {episode.sequence_id} ({episode.scene_id}): {exc}") from exc
             rows.append({

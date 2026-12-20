@@ -1,7 +1,12 @@
 """Hand-computed coverage, coordinate and signed-pose cases for public scoring."""
 
 from collections import Counter
+from contextlib import redirect_stdout
+from functools import partial
+from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -9,10 +14,13 @@ import numpy as np
 import torch
 
 try:
+    from PIL import Image
+    from xvggt.datasets import EvaluationSample
     from xvggt.evaluate import COUNT_FIELDS, evaluate_episodes
+    from xvggt.figures import check_validation_figures, write_validation_figures
     from xvggt.manifest import VALIDATION_SPLITS, load_benchmark, load_validation_manifest
     from xvggt.metrics import dense_map_metrics, relative_pose_metrics
-    from xvggt.validation import _summarize_validation, validate
+    from xvggt.validation import _summarize_validation, select_figure_sequences, validate
 except ModuleNotFoundError as exc:
     if exc.name not in {"cv2", "PIL", "yaml"}:
         raise
@@ -73,7 +81,7 @@ class ValidationTests(unittest.TestCase):
     @staticmethod
     def _row(dataset, localization_m):
         return {**dict.fromkeys(COUNT_FIELDS, 0), "dataset": dataset, "camera_count": 16,
-                "camera_localization_m_mean": localization_m}
+                "camera_localization_m_mean": localization_m, "dense_georegistration_m_mean": 2 * localization_m}
 
     def test_frozen_validation_manifest_preserves_splits_and_crop_sizes(self):
         counts = Counter((episode.dataset, episode.split) for episode in self.episodes)
@@ -97,7 +105,7 @@ class ValidationTests(unittest.TestCase):
         rows = [self._row(ep.dataset, 5.0) for ep in expected]
         with patch("xvggt.validation.evaluate_episodes", return_value=rows) as scorer:
             _, report = validate(model, roots, device="cpu", limit_per_dataset=1)
-        scorer.assert_called_once_with(model, expected, roots, device="cpu")
+        scorer.assert_called_once_with(model, expected, roots, device="cpu", on_episode=None)
         self.assertEqual(report["sequences_evaluated"], 3)
         self.assertFalse(report["complete_validation"])
         self.assertIsNone(report["selection_score_m"])
@@ -108,8 +116,49 @@ class ValidationTests(unittest.TestCase):
         report = _summarize_validation(rows)
         self.assertTrue(report["complete_validation"])
         self.assertEqual(report["selection_score_m"], 12.0)
+        self.assertEqual(report["aggregate_metrics"], {"camera_localization_m_mean": 12.0, "dense_georegistration_m_mean": 24.0})
         rows[0]["camera_count"] = 15
         self.assertIsNone(_summarize_validation(rows)["selection_score_m"])
+
+    def test_validation_renders_48_selected_sequences_while_scoring_all_768(self):
+        selection = select_figure_sequences(seed=42, limit_per_dataset=None)
+        self.assertEqual(selection, select_figure_sequences(seed=42, limit_per_dataset=None))
+        self.assertNotEqual(selection, select_figure_sequences(seed=43, limit_per_dataset=None))
+        self.assertEqual({name: len(set(ids)) for name, ids in selection.items()}, dict.fromkeys(VALIDATION_SPLITS, 16))
+
+        side, views = 112, 16
+        sample = EvaluationSample(
+            ground=torch.rand(1, views, 3, side, side), satellite=torch.rand(1, 3, side, side),
+            world_to_camera_m=torch.eye(4)[:3].expand(1, views, 3, 4),
+            world_points_m=torch.zeros(1, views, side, side, 3), depth_valid=torch.ones(1, views, side, side, dtype=torch.bool),
+            annotated_camera_xy_m=torch.zeros(1, views, 2), satellite_path="test.png",
+        )
+
+        class Model(torch.nn.Module):
+            image_size = side
+
+            def forward(self, ground, satellite):
+                return SimpleNamespace(camera_uv=torch.full((1, views, 2), 0.6))
+
+        roots = {dataset: Path(dataset) for dataset in VALIDATION_SPLITS}
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            render = partial(write_validation_figures, directory=directory, selection=selection)
+            scores = self._row("unused", 1.0)
+            scores.pop("dataset")
+            with (patch("xvggt.evaluate.load_episode", return_value=sample),
+                  patch("xvggt.evaluate.score_episode", return_value=scores) as scorer, redirect_stdout(StringIO())):
+                rows, report = validate(Model(), roots, device="cpu", on_episode=render)
+            check_validation_figures(directory, selection)
+            pngs = sorted(directory.glob("*/*.png"))
+            self.assertEqual(len(pngs), 96)
+            self.assertEqual(scorer.call_count, 768)
+            self.assertEqual(len(rows), 768)
+            self.assertTrue(report["complete_validation"])
+            overlay = next(path for path in pngs if path.name.endswith("_satellite_alignment.png"))
+            with Image.open(overlay) as image:
+                self.assertEqual(image.getpixel((55, 95)), (34, 197, 94))
+                self.assertEqual(image.getpixel((66, 84)), (239, 68, 68))
 
     def test_evaluation_restores_mixed_module_modes_on_failure(self):
         model = torch.nn.Sequential(torch.nn.Identity(), torch.nn.Identity()).train()

@@ -170,6 +170,18 @@ The reference schedule uses 20 epochs of 4,000 updates, BF16 autocast on CUDA, A
 
 The run directory holds `run.json`, `steps.jsonl`, the latest `resume.pt`, and per-epoch validation reports and `model.pt` weights under `epochs/`. `resume.pt` records the completed update count, next global request, optimizer moments, and each rank's RNG state. `--checkpoint-every` defaults to 1,000 updates, with additional saves at epoch boundaries and a requested stop. For resume, use the same dataset, sampling, precision, and rank settings. `best.json` points to the earliest lowest score among complete validation passes. `final.json` points to the last epoch's weights. Smoke validation leaves model selection unset.
 
+## TensorBoard and validation figures
+
+The `train` extra installs TensorBoard. The trainer writes events under `<output-dir>/tensorboard` at update 1 and every 50 updates by default. It records training loss components, learning rates, gradient norms before clipping, time waiting for the batch, update time, throughput, and peak allocated and reserved GPU memory across ranks.
+
+Validation follows each completed epoch. After scoring all sequences, it records mean camera localization and dense point georegistration errors in metres for each dataset and their equal-dataset aggregate. The validation events use the global optimizer step. Resume restores the events at the last committed step from the saved training row and any published validation summary.
+
+The training seed selects 16 sequences per dataset once and records their IDs in `figure_sequences.json`. Each epoch renders those same 48 sequences during its regular validation pass. `figures/epoch-0001/<dataset>/` contains the paired `<sequence_id>_satellite_alignment.png` and `<sequence_id>_ground_views.png` files. The satellite overlay shows annotated and predicted camera centres and their errors. The ground grid shows the network inputs. A smoke run renders the one sequence it scores per dataset.
+
+```sh
+tensorboard --logdir runs/train/a100-4gpu-full/tensorboard
+```
+
 ## Training capacity on one A100
 
 Run the capacity probe inside one A100 allocation. Each case starts a fresh process and runs six BF16 optimizer updates with all learning-rate groups active at 518 px. Each process writes a small `profile.json`. A CUDA out-of-memory result is recorded as `oom` so the next configuration can run.

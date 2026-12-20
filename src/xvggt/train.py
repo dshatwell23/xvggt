@@ -2,9 +2,10 @@
 
 import argparse
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict
 from datetime import timedelta
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from torch.distributed.elastic.multiprocessing.errors import record
 from torch.nn.parallel import DistributedDataParallel
 
 from .evaluate import _file_sha256
+from .figures import check_validation_figures, write_validation_figures
 from .manifest import VALIDATION_MANIFEST_SHA256
 from .model.checkpoints import initialize_from_vggt
 from .model.network import XVGGT
@@ -27,8 +29,9 @@ from .training.state import (
     capture_rng, epoch_directory, load_resume, lock_run, open_step_log, publish_epoch,
     refresh_checkpoint_pointers, restore_rng, save_resume, write_json,
 )
+from .training.telemetry import log_training, log_validation, open_tensorboard, restore_training_event, training_log_step
 from .training_data import TrainingDataset
-from .validation import PROTOCOL as VALIDATION_PROTOCOL, validate
+from .validation import PROTOCOL as VALIDATION_PROTOCOL, select_figure_sequences, validate
 
 
 def _gather(value):
@@ -56,7 +59,7 @@ def _training_step(model, optimizer, clipping, batch, device, *, bf16: bool, rat
     return {name: value.detach() for name, value in losses.items()}, norms
 
 
-def _step_report(batch, losses, norms, rates, device, started, completed):
+def _step_report(batch, losses, norms, rates, device, started, completed, *, data_wait_seconds=None):
     memory = {}
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -64,12 +67,13 @@ def _step_report(batch, losses, norms, rates, device, started, completed):
             "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
             "peak_reserved_bytes": torch.cuda.max_memory_reserved(device),
         }
+    timing = {"data_wait_seconds": data_wait_seconds} if data_wait_seconds is not None else {}
     scenes, views = batch.ground.shape[:2]
     ranks = _gather({
         "example_ids": [plan.request.index for plan in batch.plans],
         "datasets": dict(Counter(plan.dataset for plan in batch.plans)),
         "scenes": scenes, "ground_images": scenes * views, "joint_images": scenes * (views + 1),
-        "seconds": perf_counter() - started, **memory,
+        "seconds": perf_counter() - started, **timing, **memory,
     })
     averaged = torch.stack(tuple(losses.values()))
     if dist.is_initialized():
@@ -85,18 +89,33 @@ def _step_report(batch, losses, norms, rates, device, started, completed):
     }
 
 
-def _validate_epoch(model, directory, roots, device, recipe, completed, limit):
+def _validate_epoch(model, directory, roots, device, recipe, completed, limit, figure_sequences, writer):
     epoch = completed // recipe.steps_per_epoch
     distributed = dist.is_initialized()
     primary = not distributed or dist.get_rank() == 0
-    pending = [primary and not epoch_directory(directory, epoch).exists()]
+    published = epoch_directory(directory, epoch)
+    figure_dir = directory / "figures" / published.name
+    staging = figure_dir.with_name(f".{figure_dir.name}.pending")
+    pending = [primary and not published.exists(), None]
+    if pending[0] and not figure_dir.exists():
+        staging.mkdir(parents=True, exist_ok=True)
+        pending[1] = str(staging)
     if distributed:
         dist.broadcast_object_list(pending, src=0, device=device)
-    if pending[0]:
+    should_validate, staging_path = pending
+    summary = None
+    if should_validate:
+        render = None
+        if staging_path is not None:
+            render = partial(write_validation_figures, directory=Path(staging_path), selection=figure_sequences)
         cuda_devices = [device] if device.type == "cuda" else []
         with torch.random.fork_rng(devices=cuda_devices):
-            rows, summary = validate(model, roots, device=device, limit_per_dataset=limit, distributed=distributed)
+            rows, summary = validate(model, roots, device=device, limit_per_dataset=limit,
+                                     distributed=distributed, on_episode=render)
         if primary:
+            check_validation_figures(staging if render is not None else figure_dir, figure_sequences)
+            if render is not None:
+                staging.rename(figure_dir)
             summary["image_side_px"] = model.image_size
             summary["inference_precision"] = "fp16 autocast" if device.type == "cuda" else "fp32"
             publish_epoch(directory, model, epoch, completed, rows, summary)
@@ -106,6 +125,10 @@ def _validate_epoch(model, directory, roots, device, recipe, completed, limit):
             if summary["selection_score_m"] is not None:
                 print(f"Selection score (m) {summary['selection_score_m']:.4f}", flush=True)
     if primary:
+        # On resume the boundary event is purged along with the last training event.
+        if summary is None:
+            summary = json.loads((published / "summary.json").read_text(encoding="utf-8"))
+        log_validation(writer, summary, completed)
         refresh_checkpoint_pointers(directory, through_epoch=epoch, final_epoch=recipe.epochs)
     if distributed:
         dist.barrier()
@@ -172,10 +195,21 @@ def _run(args, device: torch.device, rank: int, world: int) -> None:
             changed = sorted(key for key in previous.keys() | settings.keys()
                              if previous.get(key, missing) != settings.get(key, missing))
             raise ValueError(f"Resume settings differ from run.json: {', '.join(changed)}.")
-        _run_updates(args, model, dataset, batches, roots, root, device, recipe, metadata, rank, world, stop, bf16)
+        figure_file = root / "figure_sequences.json"
+        figure_sequences = [None]
+        if rank == 0:
+            if not figure_file.exists():
+                sequences = select_figure_sequences(args.seed, settings["validation"]["limit_per_dataset"])
+                write_json(figure_file, {"seed": args.seed, "manifest_sha256": VALIDATION_MANIFEST_SHA256,
+                                        "sequences": sequences})
+            figure_sequences[0] = json.loads(figure_file.read_text(encoding="utf-8"))["sequences"]
+        if world > 1:
+            dist.broadcast_object_list(figure_sequences, src=0, device=device)
+        _run_updates(args, model, dataset, batches, roots, root, device, recipe, metadata, rank, world, stop, bf16,
+                     figure_sequences[0])
 
 
-def _run_updates(args, model, dataset, batches, roots, root, device, recipe, metadata, rank, world, stop, bf16):
+def _run_updates(args, model, dataset, batches, roots, root, device, recipe, metadata, rank, world, stop, bf16, figure_sequences):
     model.to(device)
     optimizer, clipping = build_optimizer(model)
     completed, offset = 0, 0
@@ -194,39 +228,51 @@ def _run_updates(args, model, dataset, batches, roots, root, device, recipe, met
     loader = training_loader(dataset, batches.for_rank(rank, completed, stop), workers=args.workers,
                              pin_memory=device.type == "cuda")
     limit = metadata["settings"]["validation"]["limit_per_dataset"]
-    with open_step_log(root, resume=args.resume, offset=offset) if rank == 0 else nullcontext() as log:
+    with ExitStack() as stack:
+        writer = None
+        if rank == 0:
+            log = stack.enter_context(open_step_log(root, resume=args.resume, offset=offset))
+            writer = stack.enter_context(open_tensorboard(root, resume_step=completed if args.resume else None))
+            if args.resume:
+                restore_training_event(writer, log, completed, args.log_every)
         # Resume may begin after the epoch update committed and before validation finished.
         if completed and completed % recipe.steps_per_epoch == 0:
-            _validate_epoch(model, root, roots, device, recipe, completed, limit)
+            _validate_epoch(model, root, roots, device, recipe, completed, limit, figure_sequences, writer)
         iterator = iter(loader)
         while completed < stop:
             started = perf_counter()
             update = completed + 1
             epoch_end = update % recipe.steps_per_epoch == 0
-            report_step = update == 1 or update % args.log_every == 0 or epoch_end or update == stop
+            scalar_step = training_log_step(update, args.log_every)
+            report_step = scalar_step or epoch_end or update == stop
             if report_step and device.type == "cuda":
                 torch.cuda.synchronize(device)
                 torch.cuda.reset_peak_memory_stats(device)
+            loading = perf_counter()
             batch = next(iterator)
+            data_wait = perf_counter() - loading
             rates = recipe.rates(completed)
             losses, norms = _training_step(wrapped, optimizer, clipping, batch, device, bf16=bf16, rates=rates)
             completed = update
             if report_step:
-                report = _step_report(batch, losses, norms, rates, device, started, completed)
+                report = _step_report(batch, losses, norms, rates, device, started, completed, data_wait_seconds=data_wait)
                 if rank == 0:
                     log.write((json.dumps(report, allow_nan=False) + "\n").encode("utf-8"))
                     log.flush()
+                    if scalar_step:
+                        log_training(writer, report)
                     print(f"Update {completed}/{recipe.total_updates}, V={report['views_per_scene']}, "
                           f"loss={report['losses']['objective']:.6f}", flush=True)
             if epoch_end or completed % args.checkpoint_every == 0 or completed == stop:
                 states = _gather(capture_rng(device))
                 if rank == 0:
+                    writer.flush()
                     save_resume(root, model, optimizer, run_id=metadata["run_id"], completed=completed,
                                 next_example=int(batches.offsets[completed]), rng=states, log=log)
                 if world > 1:
                     dist.barrier()
             if epoch_end:
-                _validate_epoch(model, root, roots, device, recipe, completed, limit)
+                _validate_epoch(model, root, roots, device, recipe, completed, limit, figure_sequences, writer)
         if rank == 0:
             status = "Finished" if completed == recipe.total_updates else "Paused"
             print(f"{status} at update {completed}/{recipe.total_updates}. Checkpoints in {root}", flush=True)
@@ -255,7 +301,7 @@ def main() -> None:
     parser.add_argument("--kitti-scene", action="append", help="Restrict training to a native scene for a smoke test")
     parser.add_argument("--smoke", action="store_true", help="Six updates across all LR phases, with limited validation")
     parser.add_argument("--stop-after", type=int, help="Pause at this absolute update and save a resumable checkpoint")
-    parser.add_argument("--log-every", type=int, default=20)
+    parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--checkpoint-every", type=int, default=1000)
     args = parser.parse_args()
     if min(args.log_every, args.checkpoint_every) < 1 or min(args.workers, args.seed) < 0 or args.ground_image_budget < 4:

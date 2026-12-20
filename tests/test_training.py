@@ -144,6 +144,14 @@ class TrainingTests(unittest.TestCase):
 
     def test_resume_finishes_pending_validation_and_matches_uninterrupted_updates(self):
         train = _train_module()
+        try:
+            from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+        except ModuleNotFoundError as exc:
+            if exc.name != "tensorboard":
+                raise
+            raise unittest.SkipTest("Install the xvggt train extra to test TensorBoard events.") from exc
+        from xvggt.datasets import EvaluationSample
+        from xvggt.manifest import VALIDATION_SPLITS, load_validation_manifest
         torch.set_num_threads(2)
         torch.manual_seed(19)
         from xvggt.training_data import TrainingBatch
@@ -175,11 +183,26 @@ class TrainingTests(unittest.TestCase):
             model.register_forward_pre_hook(lambda _model, inputs: (inputs[0] * (0.9 + 0.1 * torch.rand(())), inputs[1]))
             return model
 
-        def score(*args, **kwargs):
-            return [{"sequence_id": "fixture", "camera_localization_m_mean": 1.}], {
-                "complete_validation": False, "selection_score_m": None,
-                "datasets": {"satkitti": {"metrics": {"camera_localization_m_mean": 1.}}},
-            }
+        manifest = load_validation_manifest(image_size=IMAGE_SIZE)
+        episodes = [next(ep for ep in manifest if ep.dataset == dataset) for dataset in VALIDATION_SPLITS]
+        image = torch.full((1, 3, IMAGE_SIZE, IMAGE_SIZE), 0.5)
+        sample = EvaluationSample(
+            ground=image[:, None].expand(-1, 16, -1, -1, -1), satellite=image,
+            world_to_camera_m=torch.eye(4)[:3].expand(1, 16, 3, 4),
+            world_points_m=torch.zeros(1, 16, IMAGE_SIZE, IMAGE_SIZE, 3),
+            depth_valid=torch.ones(1, 16, IMAGE_SIZE, IMAGE_SIZE, dtype=torch.bool),
+            annotated_camera_xy_m=torch.zeros(1, 16, 2), satellite_path="fixture.png",
+        )
+        prediction = SimpleNamespace(camera_uv=torch.full((1, 16, 2), 0.6))
+
+        def score(*args, on_episode, **kwargs):
+            rows, datasets = [], {}
+            for index, episode in enumerate(episodes, start=1):
+                metrics = {"camera_localization_m_mean": float(index), "dense_georegistration_m_mean": 2.0 * index}
+                on_episode(episode, sample, prediction, metrics)
+                rows.append({"dataset": episode.dataset, "sequence_id": episode.sequence_id, **metrics})
+                datasets[episode.dataset] = {"metrics": metrics}
+            return rows, {"complete_validation": False, "selection_score_m": None, "datasets": datasets}
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -218,6 +241,18 @@ class TrainingTests(unittest.TestCase):
                 self.assertEqual(state["next_example"], 6)
                 self.assertFalse((path / "best.json").exists())
                 self.assertTrue((path / "final.json").is_file())
+                event_log = EventAccumulator(str(path / "tensorboard")).Reload()
+                self.assertEqual([event.step for event in event_log.Scalars("train/loss_total")], list(range(1, 7)))
+                for metric, expected in (("camera_localization_m_mean", 2.0), ("dense_georegistration_m_mean", 4.0)):
+                    events = event_log.Scalars(f"validation/aggregate/{metric}")
+                    self.assertEqual([(event.step, event.value) for event in events], [(2, expected), (4, expected), (6, expected)])
+                    self.assertTrue(all(f"validation/{dataset}/{metric}" in event_log.Tags()["scalars"] for dataset in VALIDATION_SPLITS))
+                selection = json.loads((path / "figure_sequences.json").read_text())["sequences"]
+                for epoch in range(1, 4):
+                    figures = path / "figures" / f"epoch-{epoch:04d}"
+                    expected = {f"{dataset}/{ids[0]}_{kind}.png" for dataset, ids in selection.items()
+                                for kind in ("satellite_alignment", "ground_views")}
+                    self.assertEqual({file.relative_to(figures).as_posix() for file in figures.glob("*/*.png")}, expected)
                 equivalent_rows = [{key: row[key] for key in ("learning_rates", "losses")} for row in rows]
                 return state, equivalent_rows
 
@@ -228,3 +263,9 @@ class TrainingTests(unittest.TestCase):
             torch.testing.assert_close(first["optimizer"]["state"], second["optimizer"]["state"], atol=0, rtol=0)
             torch.testing.assert_close(first["model"], second["model"], atol=0, rtol=0)
             self.assertTrue(torch.equal(first["rng"][0]["cpu"], second["rng"][0]["cpu"]))
+
+    def test_production_tensorboard_cadence(self):
+        _train_module()
+        from xvggt.training.telemetry import training_log_step
+
+        self.assertEqual([step for step in range(157) if training_log_step(step, 50)], [1, 50, 100, 150])

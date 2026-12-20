@@ -9,6 +9,7 @@ dist/
 /data/
 /checkpoints/
 /runs/
+/slurm/logs/
 /tmp/
 *.pt
 *.pth

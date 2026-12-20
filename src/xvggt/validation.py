@@ -4,49 +4,75 @@ import argparse
 from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
+import random
 from statistics import mean
 
 import torch
 from torch import distributed as dist
 
-from .evaluate import _file_sha256, _summarize, _write_reports, evaluate_episodes
-from .manifest import NUM_VIEWS, VALIDATION_MANIFEST_SHA256, VALIDATION_PER_DATASET, VALIDATION_SPLITS, load_validation_manifest
+from .evaluate import EpisodeObserver, _file_sha256, _summarize, _write_reports, evaluate_episodes
+from .manifest import Episode, NUM_VIEWS, VALIDATION_MANIFEST_SHA256, VALIDATION_PER_DATASET, VALIDATION_SPLITS, load_validation_manifest
 from .model.checkpoints import load_trained_weights
 from .model.network import XVGGT
 
 
 PROTOCOL = "xvggt-validation-v1"
+FIGURES_PER_DATASET = 16
+VALIDATION_ERRORS = ("camera_localization_m_mean", "dense_georegistration_m_mean")
+
+
+def _validation_episodes(image_size: int, limit_per_dataset: int | None) -> tuple[Episode, ...]:
+    if limit_per_dataset is not None and not 1 <= limit_per_dataset <= VALIDATION_PER_DATASET:
+        raise ValueError(f"Validation limit must be in [1,{VALIDATION_PER_DATASET}].")
+    episodes = load_validation_manifest(image_size=image_size)
+    if limit_per_dataset is None:
+        return episodes
+    counts: Counter[str] = Counter()
+    selected = []
+    for episode in episodes:
+        if counts[episode.dataset] < limit_per_dataset:
+            selected.append(episode)
+            counts[episode.dataset] += 1
+    return tuple(selected)
+
+
+def select_figure_sequences(seed: int, limit_per_dataset: int | None) -> dict[str, list[str]]:
+    """Sample fixed sequence IDs without changing the evaluation manifest or training RNG."""
+    rng = random.Random(seed)
+    episodes = _validation_episodes(518, limit_per_dataset)
+    selected = {}
+    for dataset in VALIDATION_SPLITS:
+        ids = [episode.sequence_id for episode in episodes if episode.dataset == dataset]
+        selected[dataset] = rng.sample(ids, min(FIGURES_PER_DATASET, len(ids)))
+    return selected
 
 
 def validate(
     model: XVGGT, roots: Mapping[str, Path], *, device: torch.device | str, limit_per_dataset: int | None = None,
-    distributed: bool = False,
+    distributed: bool = False, on_episode: EpisodeObserver | None = None,
 ) -> tuple[list[dict], dict]:
     """Score the saved episodes with a loaded model and return rows and a checkpoint-selection summary."""
     if missing := VALIDATION_SPLITS.keys() - roots.keys():
         raise ValueError(f"Missing validation dataset roots: {sorted(missing)}.")
-    if limit_per_dataset is not None and not 1 <= limit_per_dataset <= VALIDATION_PER_DATASET:
-        raise ValueError(f"Validation limit must be in [1,{VALIDATION_PER_DATASET}].")
-
-    episodes = load_validation_manifest(image_size=model.image_size)
-    if limit_per_dataset is not None:
-        counts: Counter[str] = Counter()
-        selected = []
-        for episode in episodes:
-            if counts[episode.dataset] < limit_per_dataset:
-                selected.append(episode)
-                counts[episode.dataset] += 1
-        episodes = tuple(selected)
-
+    episodes = _validation_episodes(model.image_size, limit_per_dataset)
     if distributed:
         rank, world = dist.get_rank(), dist.get_world_size()
-        local_rows = evaluate_episodes(model, episodes[rank::world], roots, device=device)
+        local_rows = evaluate_episodes(model, episodes[rank::world], roots, device=device, on_episode=on_episode)
         shards = [None] * world
         dist.all_gather_object(shards, local_rows)
         rows = [shards[index % world][index // world] for index in range(len(episodes))]
     else:
-        rows = evaluate_episodes(model, episodes, roots, device=device)
+        rows = evaluate_episodes(model, episodes, roots, device=device, on_episode=on_episode)
     return rows, _summarize_validation(rows)
+
+
+def aggregate_validation_errors(datasets: Mapping[str, dict]) -> dict[str, float | None]:
+    """Weight each dataset equally and leave the mean undefined if any dataset lacks it."""
+    means = {}
+    for key in VALIDATION_ERRORS:
+        values = [dataset["metrics"].get(key) for dataset in datasets.values()]
+        means[key] = mean(values) if values and all(value is not None for value in values) else None
+    return means
 
 
 def _summarize_validation(rows: list[dict]) -> dict:
@@ -60,13 +86,14 @@ def _summarize_validation(rows: list[dict]) -> dict:
         and dataset["metrics"]["camera_localization_m_mean"] is not None
         for dataset in summaries.values()
     )
-    selection_score = mean(dataset["metrics"]["camera_localization_m_mean"] for dataset in summaries.values()) if comparable else None
+    aggregate = aggregate_validation_errors(summaries)
     return {
         "protocol": PROTOCOL,
         "manifest_sha256": VALIDATION_MANIFEST_SHA256,
         "sequences_evaluated": len(rows),
         "complete_validation": complete,
-        "selection_score_m": selection_score,
+        "selection_score_m": aggregate["camera_localization_m_mean"] if comparable else None,
+        "aggregate_metrics": aggregate,
         "datasets": summaries,
     }
 
