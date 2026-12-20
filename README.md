@@ -108,6 +108,28 @@ The `xvggt-public-v1` protocol uses deterministic 518 px VGGT-compatible ground 
 
 Local reconstruction uses proper Sim(3) alignment, all relative rotation pairs, and signed translation direction for pairs with at least 1 cm annotated horizontal separation. The pose AUC integrates the accuracy curve at 5°, 10°, 15°, and 30° starting from zero at 0°. Joint accuracy takes the minimum of rotation and translation accuracy when both are defined. Rotation-only sequences contribute the rotation curve to joint AUC. The summary leaves undefined metrics as `null` and reports their coverage.
 
+## Training data on CPU
+
+The training dataset reads native Sat-MegaDepth `train` and SatKITTI `sequences/train`. It draws one example from each source per pair of seeded global requests. MegaDepth selects a reference and distinct neighbors within 80 m. KITTI selects distinct frames from one eligible temporal interval. Defaults sample from the common eligible counts in 4–16 views. Explicit requests also support eligible scenes with up to 32 views.
+
+The centroid crop planner samples a feasible physical size and native pixel window using the XView3R bounds. The requested sides are 200–250 m for MegaDepth and 150–250 m for KITTI. Training uses the recorded flip and quarter-turn for both the map and the ground geometry. Images, intrinsics, and depth are aligned before square padding. Each batch supplies normalized camera and point targets, analytical transform and dense UV targets, annotated camera UVs, and validity masks. A seed and global example index make each sample replayable.
+
+The data check can run inside a CRCV CPU allocation. In the `xvggt` environment with PyTorch `2.10.0+cu128`, install matching torchvision, then install the training dependencies.
+
+```sh
+cd ~/xvggt
+conda activate xvggt
+python -m pip install torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -e '.[train]'
+
+python -m xvggt.training_data \
+  --megadepth-root /home/da625117/datasets/aerialmd \
+  --kitti-root /home/da625117/datasets/kitti_temp \
+  --samples 2 --views 4
+```
+
+This prints native view-count eligibility, sampled frame IDs, crop sizes, augmentation, and supervision coverage. Add `--megadepth-scene 0058 --kitti-scene 2011_09_26_0002 --aspect-ratio 0.6` to replay the local four-view checks. The Python entry point is `xvggt.training_data.TrainingDataset`. Use `collate_training_batches` with a DataLoader and group requests by view count for batches with multiple scenes.
+
 ## Upstream components
 
 The model retains VGGT camera, point, transformer, and pose-encoding building blocks. The vendored copies and their copyright notices are under `src/xvggt/model/_vggt/`, with the associated [VGGT](src/xvggt/model/_vggt/LICENSE.txt) and [Apache 2.0](src/xvggt/model/_vggt/LICENSE-APACHE-2.0.txt) texts.

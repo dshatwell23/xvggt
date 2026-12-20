@@ -12,6 +12,7 @@ dependencies = ["numpy>=1.24", "torch>=2.4"]
 
 [project.optional-dependencies]
 eval = ["Pillow>=9.1", "opencv-python-headless==4.11.0.86", "PyYAML>=6"]
+train = ["xvggt[eval]", "torchvision>=0.19"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

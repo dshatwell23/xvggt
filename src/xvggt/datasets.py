@@ -1,8 +1,9 @@
-"""Replay fixed KITTI and Metropolis examples from native dataset assets."""
+"""Read calibrated ground assets and replay fixed KITTI and Metropolis examples."""
 
 from dataclasses import dataclass
 from functools import lru_cache
 import json
+import os
 from pathlib import Path
 
 import cv2
@@ -12,7 +13,7 @@ import torch
 from torch import Tensor
 
 from .manifest import Episode
-from .preprocessing import preprocess_ground_view
+from .preprocessing import prepare_ground_image
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,17 @@ class EvaluationSample:
     depth_valid: Tensor  # [1,V,H,W], including valid resized image content
     annotated_camera_xy_m: Tensor  # [1,V,2] crop-centred east/north metres
     satellite_path: str  # Relative to the dataset root.
+
+
+@dataclass(frozen=True)
+class GroundView:
+    rgb: np.ndarray  # [H,W,3] uint8
+    depth_m: np.ndarray  # [H,W] camera-Z metres
+    intrinsics: np.ndarray  # [3,3], in final input pixels
+    pose: np.ndarray  # [3,4] world to camera
+    world_points_m: np.ndarray  # [H,W,3] ENU metres
+    depth_valid: np.ndarray  # [H,W]
+    content_valid: np.ndarray  # [H,W], true for pixels from the RGB raster
 
 
 @lru_cache(maxsize=8)
@@ -41,6 +53,9 @@ def _asset(root: Path, relative: str) -> Path:
 def _read_depth(path: Path) -> np.ndarray:
     if not path.is_file():
         raise FileNotFoundError(path)
+    exr = path.suffix.lower() == ".exr"
+    if exr:
+        os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
     raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
     if raw is None:
         raise ValueError(f"Could not decode depth {path}.")
@@ -49,16 +64,23 @@ def _read_depth(path: Path) -> np.ndarray:
     if raw.dtype == np.uint16:
         depth /= 256.0
     depth[~np.isfinite(depth) | (depth <= 0)] = 0.0
+    if exr:
+        depth[depth > 1e9] = 0.0  # Sat-MegaDepth uses extreme values for missing geometry.
     return depth
 
 
-def _ground_view(rgb_path: Path, depth_path: Path, frame: dict, intrinsics, size: int):
+def load_ground_view(
+    rgb_path: Path, depth_path: Path, intrinsics: np.ndarray, rotation: np.ndarray, centre: np.ndarray,
+    target_hw: tuple[int, int], *, rng: np.random.Generator | None = None,
+    horizontal_flip: bool = False,
+) -> GroundView:
+    """Read RGB/depth, apply calibrated image transforms, and unproject depth."""
     with Image.open(rgb_path) as image:
         rgb = np.asarray(image.convert("RGB"))
-    k = np.asarray(intrinsics, dtype=np.float32).reshape(3, 3)
-    rgb, depth, k = preprocess_ground_view(rgb, _read_depth(depth_path), k, (size, size))
-    rotation = np.asarray(frame["R_c2w"], dtype=np.float32).reshape(3, 3)
-    centre = np.asarray(frame["t_c2w"], dtype=np.float32).reshape(3)
+    rgb, depth, k, content = prepare_ground_image(
+        rgb, _read_depth(depth_path), intrinsics, target_hw,
+        rng=rng, horizontal_flip=horizontal_flip,
+    )
     if not np.isfinite(rotation).all() or not np.isfinite(centre).all():
         raise ValueError(f"Non-finite camera pose for {rgb_path}.")
     pose = np.concatenate((rotation.T, -(rotation.T @ centre[:, None])), axis=1)
@@ -68,9 +90,18 @@ def _ground_view(rgb_path: Path, depth_path: Path, frame: dict, intrinsics, size
     x = (cols - k[0, 2]) * depth / k[0, 0]
     y = (rows - k[1, 2]) * depth / k[1, 1]
     world_points = np.stack((x, y, depth), axis=-1) @ rotation.T + centre
-    valid = depth > 0
+    valid = (depth > 0) & content
     world_points[~valid] = 0.0
-    return rgb, pose, world_points, valid
+    return GroundView(rgb, depth, k, pose, world_points, valid, content)
+
+
+def _ground_view(rgb_path: Path, depth_path: Path, frame: dict, intrinsics, size: int):
+    view = load_ground_view(
+        rgb_path, depth_path, np.asarray(intrinsics, dtype=np.float32).reshape(3, 3),
+        np.asarray(frame["R_c2w"], dtype=np.float32).reshape(3, 3),
+        np.asarray(frame["t_c2w"], dtype=np.float32).reshape(3), (size, size),
+    )
+    return view.rgb, view.pose, view.world_points_m, view.depth_valid
 
 
 def _kitti_metadata(root: Path, episode: Episode):
@@ -95,16 +126,21 @@ def _metropolis_metadata(root: Path, episode: Episode):
     return records, source["path"], source, selected
 
 
+def kitti_camera_pixels(source_gps, selected_gps, size_wh: tuple[int, int], gsd: float = 0.2) -> np.ndarray:
+    """Project KITTI's native GPS positions onto a camera-centred north-up tile."""
+    source_gps = np.asarray(source_gps, dtype=np.float64)[:2]
+    delta = np.asarray(selected_gps, dtype=np.float64)[:, :2] - source_gps
+    east = delta[:, 1] * np.cos(np.deg2rad(source_gps[0])) * 111_320.0
+    south = -delta[:, 0] * 111_320.0
+    return (np.asarray(size_wh, dtype=np.float64) - 1) / 2 + np.stack((east, south), axis=-1) / gsd
+
+
 def _satellite_camera_pixels(episode: Episode, source: dict, selected: list[dict], size_wh: tuple[int, int]):
     """Return annotated native tile pixel centres in [column,row] order."""
     size = np.asarray(size_wh, dtype=np.float64)
     gsd = episode.crop.native_gsd_m_per_px
     if episode.dataset == "satkitti":
-        source_gps = np.asarray(source["gps"][:2])
-        delta = np.asarray([frame["gps"][:2] for frame in selected]) - source_gps
-        east = delta[:, 1] * np.cos(np.deg2rad(source_gps[0])) * 111_320.0
-        south = -delta[:, 0] * 111_320.0
-        return (size - 1) / 2 + np.stack((east, south), axis=-1) / gsd
+        return kitti_camera_pixels(source["gps"], [frame["gps"] for frame in selected], size_wh, gsd)
 
     source_size = (source["width_px"], source["height_px"])
     source_gsd = float(source.get("meters_per_pixel", source["side_length_m"] / source_size[0]))
