@@ -1,6 +1,6 @@
 # X-VGGT
 
-X-VGGT jointly processes ground photos and one satellite crop to reconstruct the ground scene and predict its alignment to the crop. This checkout implements the original direct-regression model, the public KITTI and Metropolis evaluator, and the historical Metropolis replay. The [implementation plan](.codex/implementation/IMPLEMENTATION_PLAN.md) describes the remaining training and evaluation work.
+X-VGGT jointly processes ground photos and one satellite crop to reconstruct the ground scene and predict its alignment to the crop. This checkout includes the direct-regression model, a resumable trainer, the public KITTI and Metropolis evaluator, and the historical Metropolis replay. See the [implementation plan](.codex/implementation/IMPLEMENTATION_PLAN.md) for verification status.
 
 ## Install and test
 
@@ -37,7 +37,7 @@ with torch.inference_mode():
     output = model(ground_rgb.to(device), satellite_rgb.to(device))
 ```
 
-Supply preprocessed floating-point RGB in `[0,1]`, with ground shape `[B,V,3,518,518]` and satellite shape `[B,3,518,518]`. `output` contains OpenCV world-to-camera poses, camera intrinsics, point maps in the first camera’s local frame, and projected camera and point locations in normalized y-up satellite coordinates. `load_trained_weights` accepts the original training archive or a plain X-VGGT state dict. `initialize_from_vggt` provides the separate vanilla VGGT warm start for future training.
+Supply preprocessed floating-point RGB in `[0,1]`, with ground shape `[B,V,3,518,518]` and satellite shape `[B,3,518,518]`. `output` contains OpenCV world-to-camera poses, camera intrinsics, point maps in the first camera’s local frame, and projected camera and point locations in normalized y-up satellite coordinates. `load_trained_weights` accepts the original training archive or a plain X-VGGT state dict. Fresh training uses `initialize_from_vggt` with vanilla VGGT weights.
 
 ## Stage 1 forward-pass comparison on CRCV
 
@@ -129,6 +129,65 @@ python -m xvggt.training_data \
 ```
 
 This prints native view-count eligibility, sampled frame IDs, crop sizes, augmentation, and supervision coverage. Add `--megadepth-scene 0058 --kitti-scene 2011_09_26_0002 --aspect-ratio 0.6` to replay the local four-view checks. The Python entry point is `xvggt.training_data.TrainingDataset`. Use `collate_training_batches` with a DataLoader and group requests by view count for batches with multiple scenes.
+
+## Training objective
+
+The clean loss uses the original experiment's weights, with `5` for VGGT camera reconstruction and `1` each for VGGT point reconstruction, transform parameters, dense satellite projection, and camera-center satellite projection. Transform and dense supervision use the analytical targets. Camera-center satellite supervision uses the annotated map locations. The loss returns the objective and the individual terms as FP32 scalars.
+
+```python
+from xvggt.training.losses import compute_training_losses
+
+predictions = model(batch.ground, batch.satellite)
+losses = compute_training_losses(predictions, batch)
+losses["objective"].backward()
+```
+
+`batch` is a `TrainingBatch` on the same device as `model`. The CPU loss tests cover the weights, sparse supervision, outlier filtering, and gradient paths through the heads.
+
+## Stage 5 training smoke on CRCV
+
+After syncing the checkout, use the `xvggt` environment with the training dependencies installed. Run the following inside a single-GPU allocation. The first command pauses after update 3. The second resumes through update 6, exercising every LR group and validating after updates 2, 4, and 6.
+
+```sh
+cd ~/xvggt
+conda activate xvggt
+python -m pip install -e '.[train]'
+
+base=/home/da625117/CrossView3D/checkpoints/vggt_1B_commercial.pt
+train_args=(
+  --megadepth-root /home/da625117/datasets/aerialmd
+  --kitti-root /home/da625117/datasets/kitti_temp
+  --metropolis-root /home/da625117/datasets/MapillaryMetropolis/processed
+  --smoke --log-every 1
+)
+
+python -m xvggt.train "${train_args[@]}" --output-dir runs/train/a100-smoke \
+  --base-checkpoint "$base" --stop-after 3
+python -m xvggt.train "${train_args[@]}" --output-dir runs/train/a100-smoke --resume
+```
+
+For a four-GPU allocation on one node, use `torchrun --standalone --nproc-per-node=4 -m xvggt.train` in both commands and choose a fresh output directory. For capacity probes, run separate smokes with `--views 16`, `--views 24`, or `--views 32`. Each smoke defaults to one scene per rank. Use `--max-scenes-per-rank 2 --views 16` to also measure the two-scene case. Compare updates 5 and 6, when all LR groups are active. `steps.jsonl` records scene throughput and each rank's ground and joint image counts, dataset counts, and peak allocated and reserved GPU memory.
+
+The reference schedule uses 20 epochs of 4,000 updates, BF16 autocast on CUDA, AdamW with weight decay `0.05`, and a separate L2 gradient cap of `1.0` for the aggregator and each of the three heads. All ranks take one optimizer step on the mean of the rank-local objectives. The seeded sampler uses one shared view count per update. The reference batch size per rank is `floor(32 / ground_views)` before an optional scene cap, and each scene adds one satellite image. The six-update smoke uses a compressed schedule and validates one saved sequence per dataset.
+
+The run directory holds `run.json`, `steps.jsonl`, the latest `resume.pt`, and per-epoch validation reports and `model.pt` weights under `epochs/`. `resume.pt` records the completed update count, next global request, optimizer moments, and each rank's RNG state. `--checkpoint-every` defaults to 1,000 updates, with additional saves at epoch boundaries and a requested stop. For resume, use the same dataset, sampling, precision, and rank settings. `best.json` points to the earliest lowest score among complete validation passes. `final.json` points to the last epoch's weights. Smoke validation leaves model selection unset.
+
+## Fixed checkpoint validation
+
+The [packaged XView3R manifest](src/xvggt/benchmarks/validation.yaml) contains 256 fixed 16-view sequences from each of MegaDepth `test`, KITTI `test`, and Metropolis `val`. Replay uses the listed views in order and the stored satellite source and crop. KITTI and Metropolis use 150 m crops. MegaDepth uses its saved 200–250 m crops. Validation uses deterministic 518 px preprocessing and no augmentation.
+
+Use the `.[eval]` dependencies and run a fresh output directory for each checkpoint. On CRCV, the smoke command is:
+
+```sh
+python -m xvggt.validation \
+  --megadepth-root /home/da625117/datasets/aerialmd \
+  --kitti-root /home/da625117/datasets/kitti_temp \
+  --metropolis-root /home/da625117/datasets/MapillaryMetropolis/processed \
+  --checkpoint "$checkpoint" --limit-per-dataset 1 \
+  --output-dir runs/validation/smoke
+```
+
+Omit `--limit-per-dataset` for the full 768-sequence pass. Use `--device cpu` for CPU execution. The reports contain per-sequence scores, per-dataset coverage, and the manifest and checkpoint hashes. A complete pass produces `selection_score_m`, the mean of the three dataset mean camera localization errors. The Python entry point `xvggt.validation.validate` accepts an already loaded model and restores its training modes after scoring.
 
 ## Upstream components
 

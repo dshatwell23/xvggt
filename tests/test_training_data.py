@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -15,6 +16,31 @@ from xvggt.model.projection import project_to_satellite
 
 
 class TrainingDataTests(unittest.TestCase):
+    def test_stitched_jpeg_crop_validates_metadata_and_preserves_native_pixels(self):
+        try:
+            from PIL import Image
+            from xvggt.datasets import read_native_satellite_crop
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"cv2", "PIL", "yaml"}:
+                raise
+            self.skipTest("Install the xvggt train extra to test native satellite images.")
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "stitched_z20.jpg"
+            rgb = np.random.default_rng(4).integers(0, 256, (32, 48, 3), dtype=np.uint8)
+            Image.fromarray(rgb).save(path)
+            crop = SquareSatelliteCrop((5, 9), 8, 0.2, 28)
+            with Image.open(path) as image:
+                expected = np.asarray(image.crop((5, 9, 13, 17)).convert("RGB"))
+
+            with patch.object(Image, "MAX_IMAGE_PIXELS", 100):
+                result = read_native_satellite_crop(path, (48, 32), crop, stitched_jpeg=True)
+                np.testing.assert_array_equal(result, expected)
+                with self.assertRaisesRegex(ValueError, "dimensions disagree"):
+                    read_native_satellite_crop(path, (47, 32), crop, stitched_jpeg=True)
+                with self.assertRaises(Image.DecompressionBombError):
+                    read_native_satellite_crop(path, (48, 32), crop, stitched_jpeg=False)
+
     def test_centroid_crop_keeps_margin_and_counts_physical_centres(self):
         cameras = np.array([[345.0, 287.0], [345.003, 287.003], [394.0, 316.0]])
         options = dict(source_wh=(1000, 1050), gsd=0.2, side_range_m=(150.0, 175.0), output_side=518)

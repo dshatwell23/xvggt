@@ -1,6 +1,7 @@
 """Evaluate X-VGGT on one frozen 1,024-sequence public benchmark."""
 
 import argparse
+from collections.abc import Mapping, Sequence
 import csv
 from hashlib import sha256
 import json
@@ -10,7 +11,7 @@ from statistics import mean
 import torch
 
 from .datasets import load_episode
-from .manifest import BENCHMARK_SIZE, MANIFEST_HASHES, load_benchmark
+from .manifest import BENCHMARK_SIZE, MANIFEST_HASHES, Episode, load_benchmark
 from .metrics import MIN_TRANSLATION_BASELINE_M, POSE_THRESHOLDS_DEG, score_episode
 from .model.checkpoints import load_trained_weights
 from .model.network import XVGGT
@@ -50,29 +51,54 @@ def _file_sha256(path: Path) -> str:
 
 
 @torch.inference_mode()
+def evaluate_episodes(
+    model: XVGGT, episodes: Sequence[Episode], roots: Mapping[str, Path], *, device: torch.device | str,
+) -> list[dict]:
+    """Score fixed episodes with a model already on the requested device."""
+    device_type = torch.device(device).type
+    modes = [(module, module.training) for module in model.modules()]
+    rows = []
+    try:
+        model.eval()
+        for index, episode in enumerate(episodes, start=1):
+            dataset = episode.dataset
+            try:
+                sample = load_episode(roots[dataset], episode)
+                with torch.autocast(device_type, dtype=torch.float16, enabled=device_type == "cuda"):
+                    output = model(sample.ground.to(device), sample.satellite.to(device))
+                with torch.autocast(device_type, enabled=False):
+                    metrics = score_episode(output, sample, episode.crop)
+            except Exception as exc:
+                raise RuntimeError(f"{dataset} {episode.sequence_id} ({episode.scene_id}): {exc}") from exc
+            rows.append({
+                "dataset": dataset, "sequence_id": episode.sequence_id, "scene_id": episode.scene_id,
+                "satellite_path": sample.satellite_path, **metrics,
+            })
+            del sample, output
+            if index == 1 or index % 16 == 0 or index == len(episodes):
+                print(f"Scored {index}/{len(episodes)} sequences ({dataset} {episode.sequence_id})", flush=True)
+    finally:
+        for module, was_training in modes:
+            module.training = was_training
+    return rows
+
+
 def evaluate(model: XVGGT, dataset: str, root: Path, *, device: str, limit: int | None = None) -> list[dict]:
-    """Stream the benchmark through a loaded model, with a prefix for smoke tests."""
+    """Stream the public benchmark, with an optional prefix for smoke tests."""
     if limit is not None and not 1 <= limit <= BENCHMARK_SIZE:
         raise ValueError(f"Sequence limit must be between 1 and {BENCHMARK_SIZE}.")
     episodes = load_benchmark(dataset, image_size=model.image_size)[:limit]
     model.to(device).eval()
-    rows = []
-    for index, episode in enumerate(episodes, start=1):
-        try:
-            sample = load_episode(root, episode)
-            with torch.autocast(device, dtype=torch.float16, enabled=device == "cuda"):
-                output = model(sample.ground.to(device), sample.satellite.to(device))
-            metrics = score_episode(output, sample, episode.crop)
-        except Exception as exc:
-            raise RuntimeError(f"{dataset} {episode.sequence_id} ({episode.scene_id}): {exc}") from exc
-        rows.append({
-            "dataset": dataset, "sequence_id": episode.sequence_id, "scene_id": episode.scene_id,
-            "satellite_path": sample.satellite_path, **metrics,
-        })
-        del sample, output
-        if index == 1 or index % 16 == 0 or index == len(episodes):
-            print(f"Scored {index}/{len(episodes)} {dataset} sequences ({episode.sequence_id})", flush=True)
-    return rows
+    return evaluate_episodes(model, episodes, {dataset: root}, device=device)
+
+
+def _write_reports(output_dir: Path, rows: list[dict], summary: dict) -> None:
+    output_dir.mkdir(parents=True)
+    with (output_dir / "metrics.csv").open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
+    (output_dir / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
 def main() -> None:
@@ -115,12 +141,7 @@ def main() -> None:
         **_summarize(rows),
     }
 
-    args.output_dir.mkdir(parents=True)
-    with (args.output_dir / "metrics.csv").open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=rows[0])
-        writer.writeheader()
-        writer.writerows(rows)
-    (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    _write_reports(args.output_dir, rows, summary)
     print(f"Wrote evaluation to {args.output_dir}")
     for name in HEADLINE_METRICS:
         print(f"{name} = {summary['metrics'][name]}")

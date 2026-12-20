@@ -7,30 +7,11 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from .datasets import _asset, _read_metadata, kitti_camera_pixels
+from .datasets import Frame, ViewSelection, _asset, _read_metadata, kitti_camera_pixels, load_megadepth_selection
 
 
 MEGADEPTH_NEIGHBORHOOD_M = 80.0
 KITTI_GSD_M_PER_PX = 0.2
-
-
-@dataclass(frozen=True)
-class Frame:
-    view_id: str
-    rgb: Path
-    depth: Path
-    intrinsics: np.ndarray  # [3,3]
-    camera_to_world: np.ndarray  # [3,4], ENU metres
-    gps: np.ndarray  # [2], latitude, longitude
-
-
-@dataclass(frozen=True)
-class ViewSelection:
-    frames: tuple[Frame, ...]
-    satellite_path: Path
-    source_wh: tuple[int, int]
-    camera_source_xy: np.ndarray  # [V,2] native tile columns and rows
-    native_gsd: float
 
 
 @dataclass(frozen=True)
@@ -82,51 +63,7 @@ class MegaDepthScene:
         eligible = [index for index, row in enumerate(self.neighbors) if len(row) >= views - 1]
         reference = int(rng.choice(eligible))
         indices = [reference, *rng.choice(self.neighbors[reference], size=views - 1, replace=False)]
-        frames = tuple(self._frame(self.stems[index]) for index in indices)
-        directory = self.root / "sat" / self.scene_id
-        with_map = np.load(directory / "stitched_z20_latlon.npy", mmap_mode="r", allow_pickle=False)
-        pixels, gsd = _megadepth_satellite_geometry(np.stack([frame.gps for frame in frames]), with_map)
-        height, width = with_map.shape[:2]
-        return ViewSelection(frames, directory / "stitched_z20.jpg", (width, height), pixels, gsd)
-
-    def _frame(self, stem: str) -> Frame:
-        base = self.root / "processed" / self.scene_id
-        with np.load(_asset(base, f"{stem}.npz"), allow_pickle=False) as camera:
-            matrix = np.asarray(camera["cam2world"], dtype=np.float32)
-            intrinsics = np.asarray(camera["intrinsics"], dtype=np.float32)
-            gps = np.asarray(camera["gps"], dtype=np.float64)
-        if matrix.shape != (4, 4) or intrinsics.shape != (3, 3) or gps.shape != (2,):
-            raise ValueError(f"Malformed camera metadata in {base / (stem + '.npz')}.")
-        return Frame(stem, _asset(base, f"{stem}.jpg"), _asset(base, f"{stem}.exr"), intrinsics, matrix[:3], gps)
-
-
-def _megadepth_satellite_geometry(gps: np.ndarray, latlon: np.ndarray) -> tuple[np.ndarray, float]:
-    """Map latitude/longitude to native pixels and measure the local source GSD."""
-    if latlon.ndim != 3 or latlon.shape[-1] != 2 or min(latlon.shape[:2]) < 2:
-        raise ValueError("Sat-MegaDepth latitude/longitude raster must have shape [H,W,2].")
-    height, width = latlon.shape[:2]
-    northwest, southeast = np.asarray([latlon[0, 0], latlon[-1, -1]], dtype=np.float64)
-    if not np.isfinite(gps).all() or not (northwest[0] > southeast[0] and southeast[1] > northwest[1]):
-        raise ValueError("Invalid GPS or Sat-MegaDepth north-up satellite bounds.")
-    row_col = (gps - northwest) / (southeast - northwest) * np.asarray([height - 1, width - 1])
-    pixels = row_col[:, ::-1].copy()
-    mid = (pixels.min(axis=0) + pixels.max(axis=0)) / 2
-    x, y = np.clip(np.rint(mid), 0, (width - 1, height - 1)).astype(int)
-    left, right = max(0, x - 16), min(width - 1, x + 16)
-    top, bottom = max(0, y - 16), min(height - 1, y + 16)
-    east = _haversine(latlon[y, left], latlon[y, right]) / (right - left)
-    north = _haversine(latlon[top, x], latlon[bottom, x]) / (bottom - top)
-    gsd = max(east, north)
-    if not np.isfinite(gsd) or gsd <= 0:
-        raise ValueError("Could not estimate a positive Sat-MegaDepth satellite GSD.")
-    return pixels, float(gsd)
-
-
-def _haversine(first: np.ndarray, second: np.ndarray) -> float:
-    a, b = np.radians(np.asarray([first, second], dtype=np.float64))
-    dlat, dlon = b - a
-    value = np.sin(dlat / 2) ** 2 + np.cos(a[0]) * np.cos(b[0]) * np.sin(dlon / 2) ** 2
-    return float(2 * 6_371_008.8 * np.arcsin(np.sqrt(value)))
+        return load_megadepth_selection(self.root, self.scene_id, tuple(self.stems[index] for index in indices))
 
 
 def _selected_scenes(native: tuple[str, ...], requested: tuple[str, ...] | None) -> tuple[str, ...]:

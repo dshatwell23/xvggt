@@ -17,10 +17,10 @@ from .augmentation import (
     augment_satellite_colors, sample_satellite_augmentation,
 )
 from .crops import CropPlan, InfeasibleCrop, plan_centroid_crop
-from .datasets import load_ground_view
+from .datasets import ViewSelection, load_ground_view, read_native_satellite_crop
 from .geometry import analytical_geo_transform, normalize_ground_geometry
 from .model.projection import project_to_satellite
-from .training_sources import ViewSelection, load_kitti_scenes, load_megadepth_scenes
+from .training_sources import load_kitti_scenes, load_megadepth_scenes
 
 
 DATASETS = ("satmegadepth", "satkitti")
@@ -73,7 +73,13 @@ class TrainingBatch:
     plans: tuple[TrainingPlan, ...]
 
     def to(self, device: torch.device | str, *, non_blocking: bool = False) -> "TrainingBatch":
-        values = {field.name: getattr(self, field.name).to(device, non_blocking=non_blocking)
+        return self._map_tensors(lambda tensor: tensor.to(device, non_blocking=non_blocking))
+
+    def pin_memory(self) -> "TrainingBatch":
+        return self._map_tensors(Tensor.pin_memory)
+
+    def _map_tensors(self, transform) -> "TrainingBatch":
+        values = {field.name: transform(getattr(self, field.name))
                   for field in fields(self) if field.name != "plans"}
         return TrainingBatch(**values, plans=self.plans)
 
@@ -187,12 +193,9 @@ def _load_training_plan(plan: TrainingPlan) -> TrainingBatch:
     selection, aug = plan.selection, plan.augmentation
     crop = plan.satellite.crop
     size = crop.output_side_px
-    x, y = crop.origin_xy
-    side = crop.native_side_px
-    with Image.open(selection.satellite_path) as image:
-        if image.size != selection.source_wh:
-            raise ValueError(f"Satellite raster dimensions disagree with metadata for {selection.satellite_path}.")
-        cropped = np.asarray(image.crop((x, y, x + side, y + side)).convert("RGB"))
+    cropped = read_native_satellite_crop(
+        selection.satellite_path, selection.source_wh, crop, stitched_jpeg=plan.dataset == "satmegadepth",
+    )
     resized = Image.fromarray(aug.apply_raster(cropped)).resize((size, size), Image.Resampling.BICUBIC)
     satellite = torch.from_numpy(np.array(resized)).permute(2, 0, 1).contiguous().float().div_(255)
     satellite = augment_satellite_colors(satellite, aug, plan.augmentation_seed)

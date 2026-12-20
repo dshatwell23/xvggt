@@ -1,4 +1,4 @@
-"""Read calibrated ground assets and replay fixed KITTI and Metropolis examples."""
+"""Read calibrated ground assets and replay fixed train-time and public evaluation examples."""
 
 from dataclasses import dataclass
 from functools import lru_cache
@@ -9,9 +9,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image
+from PIL.JpegImagePlugin import JpegImageFile
 import torch
 from torch import Tensor
 
+from .geometry import SquareSatelliteCrop
 from .manifest import Episode
 from .preprocessing import prepare_ground_image
 
@@ -25,6 +27,25 @@ class EvaluationSample:
     depth_valid: Tensor  # [1,V,H,W], including valid resized image content
     annotated_camera_xy_m: Tensor  # [1,V,2] crop-centred east/north metres
     satellite_path: str  # Relative to the dataset root.
+
+
+@dataclass(frozen=True)
+class Frame:
+    view_id: str
+    rgb: Path
+    depth: Path
+    intrinsics: np.ndarray  # [3,3]
+    camera_to_world: np.ndarray  # [3,4], ENU metres
+    gps: np.ndarray  # [2], latitude, longitude
+
+
+@dataclass(frozen=True)
+class ViewSelection:
+    frames: tuple[Frame, ...]
+    satellite_path: Path
+    source_wh: tuple[int, int]
+    camera_source_xy: np.ndarray  # [V,2] native tile columns and rows
+    native_gsd: float
 
 
 @dataclass(frozen=True)
@@ -48,6 +69,72 @@ def _asset(root: Path, relative: str) -> Path:
     if path.is_absolute() or ".." in path.parts:
         raise ValueError(f"Expected a dataset-relative asset path, got {relative!r}.")
     return root / path
+
+
+def load_megadepth_selection(root: Path, scene_id: str, view_ids: tuple[str, ...]) -> ViewSelection:
+    """Resolve an ordered MegaDepth view list and its native stitched-map geometry."""
+    base = _asset(root / "processed", scene_id)
+    frames = []
+    for stem in view_ids:
+        path = _asset(base, f"{stem}.npz")
+        with np.load(path, allow_pickle=False) as camera:
+            matrix = np.asarray(camera["cam2world"], dtype=np.float32)
+            intrinsics = np.asarray(camera["intrinsics"], dtype=np.float32)
+            gps = np.asarray(camera["gps"], dtype=np.float64)
+        if matrix.shape != (4, 4) or intrinsics.shape != (3, 3) or gps.shape != (2,):
+            raise ValueError(f"Malformed camera metadata in {path}.")
+        frames.append(Frame(stem, _asset(base, f"{stem}.jpg"), _asset(base, f"{stem}.exr"), intrinsics, matrix[:3], gps))
+    directory = _asset(root / "sat", scene_id)
+    latlon = np.load(directory / "stitched_z20_latlon.npy", mmap_mode="r", allow_pickle=False)
+    pixels, gsd = _megadepth_satellite_geometry(np.stack([frame.gps for frame in frames]), latlon)
+    height, width = latlon.shape[:2]
+    return ViewSelection(tuple(frames), directory / "stitched_z20.jpg", (width, height), pixels, gsd)
+
+
+def _megadepth_satellite_geometry(gps: np.ndarray, latlon: np.ndarray) -> tuple[np.ndarray, float]:
+    """Map latitude/longitude to native pixels and measure the local source GSD."""
+    if latlon.ndim != 3 or latlon.shape[-1] != 2 or min(latlon.shape[:2]) < 2:
+        raise ValueError("Sat-MegaDepth latitude/longitude raster must have shape [H,W,2].")
+    height, width = latlon.shape[:2]
+    northwest, southeast = np.asarray([latlon[0, 0], latlon[-1, -1]], dtype=np.float64)
+    if not np.isfinite(gps).all() or not (northwest[0] > southeast[0] and southeast[1] > northwest[1]):
+        raise ValueError("Invalid GPS or Sat-MegaDepth north-up satellite bounds.")
+    row_col = (gps - northwest) / (southeast - northwest) * np.asarray([height - 1, width - 1])
+    pixels = row_col[:, ::-1].copy()
+    mid = (pixels.min(axis=0) + pixels.max(axis=0)) / 2
+    x, y = np.clip(np.rint(mid), 0, (width - 1, height - 1)).astype(int)
+    left, right = max(0, x - 16), min(width - 1, x + 16)
+    top, bottom = max(0, y - 16), min(height - 1, y + 16)
+    east = _haversine(latlon[y, left], latlon[y, right]) / (right - left)
+    north = _haversine(latlon[top, x], latlon[bottom, x]) / (bottom - top)
+    gsd = max(east, north)
+    if not np.isfinite(gsd) or gsd <= 0:
+        raise ValueError("Could not estimate a positive Sat-MegaDepth satellite GSD.")
+    return pixels, float(gsd)
+
+
+def _haversine(first: np.ndarray, second: np.ndarray) -> float:
+    a, b = np.radians(np.asarray([first, second], dtype=np.float64))
+    dlat, dlon = b - a
+    value = np.sin(dlat / 2) ** 2 + np.cos(a[0]) * np.cos(b[0]) * np.sin(dlon / 2) ** 2
+    return float(2 * 6_371_008.8 * np.arcsin(np.sqrt(value)))
+
+
+def read_native_satellite_crop(
+    path: Path, source_wh: tuple[int, int], crop: SquareSatelliteCrop, *, stitched_jpeg: bool,
+) -> np.ndarray:
+    """Read the resolved RGB crop after verifying the source raster dimensions."""
+    x, y = crop.origin_xy
+    side = crop.native_side_px
+    # Stitched JPEG headers are checked against the paired latitude/longitude raster before decoding.
+    open_tile = JpegImageFile if stitched_jpeg else Image.open
+    with open_tile(path) as image:
+        if image.size != source_wh:
+            raise ValueError(f"Satellite raster dimensions disagree with metadata for {path}.")
+        width, height = source_wh
+        if not (0 <= x < x + side <= width and 0 <= y < y + side <= height):
+            raise ValueError(f"The crop window lies outside the native satellite tile {path}.")
+        return np.asarray(image.crop((x, y, x + side, y + side)).convert("RGB"))
 
 
 def _read_depth(path: Path) -> np.ndarray:
@@ -95,18 +182,19 @@ def load_ground_view(
     return GroundView(rgb, depth, k, pose, world_points, valid, content)
 
 
-def _ground_view(rgb_path: Path, depth_path: Path, frame: dict, intrinsics, size: int):
-    view = load_ground_view(
+def _ground_view(rgb_path: Path, depth_path: Path, frame: dict, intrinsics, size: int) -> GroundView:
+    return load_ground_view(
         rgb_path, depth_path, np.asarray(intrinsics, dtype=np.float32).reshape(3, 3),
         np.asarray(frame["R_c2w"], dtype=np.float32).reshape(3, 3),
         np.asarray(frame["t_c2w"], dtype=np.float32).reshape(3), (size, size),
     )
-    return view.rgb, view.pose, view.world_points_m, view.depth_valid
 
 
 def _kitti_metadata(root: Path, episode: Episode):
     frames = _read_metadata(root / "sequences" / episode.split / f"{episode.scene_id}.json")["frame_data"]
     selected = [frames[int(index)] for index in episode.view_ids]
+    if episode.satellite_source_index is None:
+        raise ValueError("The fixed KITTI example needs a satellite source index.")
     source = frames[episode.satellite_source_index]
     records = [(frame, frame["K"], "raw/data/" + frame["rgb"], "depth/data_depth_annotated/" + frame["depth"])
                for frame in selected]
@@ -122,6 +210,8 @@ def _metropolis_metadata(root: Path, episode: Episode):
         view = sample["extrinsics"][orientation]
         records.append((view, sample["K"], view["rgb"], view["depth"]))
         selected.append(sample)
+    if episode.satellite_source_index is None:
+        raise ValueError("The fixed Metropolis example needs a satellite source index.")
     source = samples[episode.satellite_source_index]["sat"]
     return records, source["path"], source, selected
 
@@ -159,6 +249,8 @@ def _satellite_camera_pixels(episode: Episode, source: dict, selected: list[dict
 
 def load_episode(root: Path, episode: Episode) -> EvaluationSample:
     """Load the stored tile, crop, and all views in exact manifest order."""
+    if episode.dataset == "satmegadepth":
+        return _load_megadepth_episode(root, episode)
     read_metadata = _kitti_metadata if episode.dataset == "satkitti" else _metropolis_metadata
     records, tile_path, source, selected = read_metadata(root, episode)
     crop = episode.crop
@@ -177,13 +269,35 @@ def load_episode(root: Path, episode: Episode) -> EvaluationSample:
 
     views = [_ground_view(_asset(root, rgb), _asset(root, depth), frame, k, size)
              for frame, k, rgb, depth in records]
-    rgb, poses, points, masks = (torch.from_numpy(np.stack(items))[None] for items in zip(*views, strict=True))
+    return _evaluation_sample(views, satellite, pixels, crop, tile_path)
+
+
+def _load_megadepth_episode(root: Path, episode: Episode) -> EvaluationSample:
+    selection = load_megadepth_selection(root, episode.scene_id, episode.view_ids)
+    crop = episode.crop
+    pixels = selection.camera_source_xy
+    if not np.isclose(crop.native_gsd_m_per_px, selection.native_gsd, rtol=1e-4, atol=1e-6):
+        raise ValueError("Stored MegaDepth crop GSD disagrees with the native map.")
+    if (pixels < 0).any() or (pixels > np.asarray(selection.source_wh) - 1).any():
+        raise ValueError("Annotated MegaDepth camera positions exceed the native satellite tile.")
+    native_rgb = read_native_satellite_crop(selection.satellite_path, selection.source_wh, crop, stitched_jpeg=True)
+    size = crop.output_side_px
+    satellite = np.array(Image.fromarray(native_rgb).resize((size, size), Image.Resampling.BICUBIC))
+    views = [load_ground_view(frame.rgb, frame.depth, frame.intrinsics, frame.camera_to_world[:, :3],
+                              frame.camera_to_world[:, 3], (size, size)) for frame in selection.frames]
+    return _evaluation_sample(views, satellite, pixels, crop, selection.satellite_path.relative_to(root).as_posix())
+
+
+def _evaluation_sample(
+    views: list[GroundView], satellite: np.ndarray, pixels: np.ndarray, crop: SquareSatelliteCrop, tile_path: str,
+) -> EvaluationSample:
+    rgb = torch.from_numpy(np.stack([view.rgb for view in views]))[None]
     return EvaluationSample(
         ground=rgb.permute(0, 1, 4, 2, 3).contiguous().float().div_(255.0),
         satellite=torch.from_numpy(satellite).permute(2, 0, 1)[None].contiguous().float().div_(255.0),
-        world_to_camera_m=poses,
-        world_points_m=points,
-        depth_valid=masks,
+        world_to_camera_m=torch.from_numpy(np.stack([view.pose for view in views]))[None],
+        world_points_m=torch.from_numpy(np.stack([view.world_points_m for view in views]))[None],
+        depth_valid=torch.from_numpy(np.stack([view.depth_valid for view in views]))[None],
         annotated_camera_xy_m=crop.source_pixels_to_metric(torch.from_numpy(pixels)).float()[None],
         satellite_path=tile_path,
     )
