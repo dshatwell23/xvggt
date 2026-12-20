@@ -9,10 +9,14 @@ from torch.utils.data import DataLoader, Sampler
 from ..training_data import TrainingBatch, TrainingDataset, TrainingRequest, collate_training_batches
 
 
+LONG_VIEW_RANGE = (24, 32)
+LONG_VIEW_INTERVAL = 10
+
+
 class TrainingBatches:
     def __init__(
         self, dataset: TrainingDataset, *, updates: int, world_size: int, ground_budget: int,
-        max_scenes: int | None, fixed_views: int | None,
+        max_scenes: int | None, fixed_views: int | None, mix_long_views: bool = False,
     ) -> None:
         if fixed_views is None:
             counts = dataset.default_counts
@@ -22,10 +26,24 @@ class TrainingBatches:
             ):
                 raise ValueError(f"Both training sources need eligible scenes with {fixed_views} distinct views.")
             counts = (fixed_views,)
-        if world_size < 1 or updates < 1 or ground_budget < max(counts) or (max_scenes is not None and max_scenes < 1):
+        upper = max(counts)
+        if mix_long_views:
+            lower, upper = LONG_VIEW_RANGE
+            if fixed_views is not None or updates % LONG_VIEW_INTERVAL:
+                raise ValueError("The long-view mix requires variable view counts and a whole number of ten-update blocks.")
+            eligible = dataset.eligible_scene_counts()
+            if any(not by_count[views] for by_count in eligible.values() for views in range(lower, upper + 1)):
+                raise ValueError(f"Both training sources need eligible scenes across the {lower}–{upper} view range.")
+        if world_size < 1 or updates < 1 or ground_budget < upper or (max_scenes is not None and max_scenes < 1):
             raise ValueError("The batch policy must fit at least one scene for every scheduled view count.")
         rng = np.random.default_rng(np.random.SeedSequence((dataset.seed, 0x42415443)))
         self.views = rng.choice(counts, size=updates)
+        if mix_long_views:
+            # Give every ten-update block one long batch without changing its other draws.
+            long_rng = np.random.default_rng(np.random.SeedSequence((dataset.seed, 0x4C4F4E47)))
+            blocks = np.arange(0, updates, LONG_VIEW_INTERVAL)
+            indices = blocks + long_rng.integers(LONG_VIEW_INTERVAL, size=len(blocks))
+            self.views[indices] = long_rng.integers(lower, upper + 1, size=len(blocks))
         self.scenes_per_rank = ground_budget // self.views
         if max_scenes is not None:
             self.scenes_per_rank = np.minimum(self.scenes_per_rank, max_scenes)

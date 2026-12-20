@@ -105,6 +105,28 @@ class TrainingTests(unittest.TestCase):
         probe = TrainingBatches(_Catalog(), updates=3, world_size=4, ground_budget=32, max_scenes=1, fixed_views=32)
         self.assertEqual([batch[0].num_views for batch in probe.for_rank(0, 0, 3)], [32] * 3)
 
+    def test_long_view_mix_has_one_long_update_per_block_and_replays_after_resume(self):
+        _train_module()
+        from xvggt.training.batches import TrainingBatches
+
+        options = dict(updates=100, world_size=4, ground_budget=32, max_scenes=6, fixed_views=None)
+        reference = TrainingBatches(_Catalog(), **options)
+        mixed = TrainingBatches(_Catalog(), **options, mix_long_views=True)
+        long = mixed.views >= 24
+        self.assertEqual(long.reshape(-1, 10).sum(axis=1).tolist(), [1] * 10)
+        self.assertTrue((mixed.views[long] <= 32).all())
+        self.assertTrue((mixed.views[~long] == reference.views[~long]).all())
+        self.assertTrue((mixed.scenes_per_rank[long] == 1).all())
+
+        ranks = [list(mixed.for_rank(rank, 0, 100)) for rank in range(4)]
+        ids = [request.index for batches in zip(*ranks, strict=True) for batch in batches for request in batch]
+        self.assertEqual(ids, list(range(mixed.offsets[-1])))
+        resumed = TrainingBatches(_Catalog(), **options, mix_long_views=True)
+        for rank, batches in enumerate(ranks):
+            self.assertEqual(list(resumed.for_rank(rank, 53, 100)), batches[53:])
+        with self.assertRaisesRegex(ValueError, "batch policy"):
+            TrainingBatches(_Catalog(), **(options | {"ground_budget": 31}), mix_long_views=True)
+
     def test_best_uses_complete_validation_and_breaks_ties_by_epoch(self):
         _train_module()
         from xvggt.training.state import epoch_directory, refresh_checkpoint_pointers, write_json

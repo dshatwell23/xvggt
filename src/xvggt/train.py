@@ -20,7 +20,7 @@ from .evaluate import _file_sha256
 from .manifest import VALIDATION_MANIFEST_SHA256
 from .model.checkpoints import initialize_from_vggt
 from .model.network import XVGGT
-from .training.batches import TrainingBatches, training_loader
+from .training.batches import LONG_VIEW_INTERVAL, LONG_VIEW_RANGE, TrainingBatches, training_loader
 from .training.losses import compute_training_losses
 from .training.schedule import REFERENCE, SMOKE, build_optimizer
 from .training.state import (
@@ -139,7 +139,7 @@ def _run(args, device: torch.device, rank: int, world: int) -> None:
         megadepth_scenes=train_scenes[0] or None, kitti_scenes=train_scenes[1] or None,
     )
     batches = TrainingBatches(dataset, updates=recipe.total_updates, world_size=world, ground_budget=args.ground_image_budget,
-                              max_scenes=max_scenes, fixed_views=views)
+                              max_scenes=max_scenes, fixed_views=views, mix_long_views=args.mix_long_views)
     settings = {
         "schedule": asdict(recipe), "seed": args.seed, "world_size": world, "device_type": device.type,
         "precision": "bf16" if bf16 else "fp32", "torch_version": str(torch.__version__), "image_size": model.image_size,
@@ -152,6 +152,8 @@ def _run(args, device: torch.device, rank: int, world: int) -> None:
         "validation": {"protocol": VALIDATION_PROTOCOL, "manifest_sha256": VALIDATION_MANIFEST_SHA256,
                        "limit_per_dataset": 1 if args.smoke else None},
     }
+    if args.mix_long_views:
+        settings["long_views"] = {"range": list(LONG_VIEW_RANGE), "interval_updates": LONG_VIEW_INTERVAL}
     if rank == 0 and not args.resume:
         root.mkdir(parents=True, exist_ok=False)
     if world > 1:
@@ -164,8 +166,11 @@ def _run(args, device: torch.device, rank: int, world: int) -> None:
         if world > 1:
             dist.barrier()
         metadata = json.loads((root / "run.json").read_text(encoding="utf-8"))
-        if metadata["settings"] != settings:
-            changed = [key for key, value in settings.items() if metadata["settings"].get(key) != value]
+        previous = metadata["settings"]
+        if previous != settings:
+            missing = object()
+            changed = sorted(key for key in previous.keys() | settings.keys()
+                             if previous.get(key, missing) != settings.get(key, missing))
             raise ValueError(f"Resume settings differ from run.json: {', '.join(changed)}.")
         _run_updates(args, model, dataset, batches, roots, root, device, recipe, metadata, rank, world, stop, bf16)
 
@@ -243,7 +248,9 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=2, help="Loader workers per rank")
     parser.add_argument("--ground-image-budget", type=int, default=32)
     parser.add_argument("--max-scenes-per-rank", type=int)
-    parser.add_argument("--views", type=int, help="Fixed ground view count for capacity probes")
+    view_policy = parser.add_mutually_exclusive_group()
+    view_policy.add_argument("--views", type=int, help="Fixed ground view count for capacity probes")
+    view_policy.add_argument("--mix-long-views", action="store_true", help="Use 24–32 ground views on one in ten updates")
     parser.add_argument("--megadepth-scene", action="append", help="Restrict training to a native scene for a smoke test")
     parser.add_argument("--kitti-scene", action="append", help="Restrict training to a native scene for a smoke test")
     parser.add_argument("--smoke", action="store_true", help="Six updates across all LR phases, with limited validation")
@@ -253,6 +260,9 @@ def main() -> None:
     args = parser.parse_args()
     if min(args.log_every, args.checkpoint_every) < 1 or min(args.workers, args.seed) < 0 or args.ground_image_budget < 4:
         parser.error("Log and checkpoint intervals must be positive, workers and seed nonnegative, and image budget at least 4.")
+    if args.mix_long_views and (args.smoke or args.ground_image_budget < LONG_VIEW_RANGE[1]):
+        parser.error("The long-view mix uses the full schedule and needs a ground-image budget of at least 32. "
+                     "Use --stop-after to run a short pilot.")
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     rank, world = int(os.environ.get("RANK", "0")), int(os.environ.get("WORLD_SIZE", "1"))
     device = torch.device(args.device)

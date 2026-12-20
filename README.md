@@ -193,6 +193,19 @@ probe 16 1 && probe 16 2 && probe 24 1 && probe 32 1 && probe 4 8
 
 `v16-b2` checks the 32-ground-image budget at 16 views. `v4-b8` checks the 40 joint images produced at the low end of that same budget. The reports include per-step memory peaks, the mix of dataset scenes, and median update time after two warmup updates. The fixed-batch time projection covers 80,000 updates at that measured configuration. Validation, checkpoint I/O, and multi-GPU communication contribute separate costs.
 
+### Mixed-view pilot on one A100
+
+The A100 fixed-batch probes all fit. The eight-scene, four-view case reserved 78.6 GiB. Use a six-scene cap for the mixed-view pilot to keep the two-scene, 16-view batch and limit the total to 36 joint images per update. `--mix-long-views` randomly chooses one update in each block of ten for 24–32 views and uses 4–16 views for the other nine. With a 32-ground-image budget, each long-view update uses one scene. Use the `probe_args` from above in the same shell, or pass the three arguments directly.
+
+```sh
+python -m xvggt.train "${probe_args[@]}" \
+  --metropolis-root /home/da625117/datasets/MapillaryMetropolis/processed \
+  --output-dir runs/train/a100-mixed-long-pilot --ground-image-budget 32 \
+  --max-scenes-per-rank 6 --mix-long-views --stop-after 190 --log-every 1
+```
+
+This runs the first 190 updates of the 80,000-update schedule, including 19 long-view updates. The default seed covers every count in 4–16 and 24–32 by that stop point. Use `steps.jsonl` to check peak reserved memory across the view counts and estimate update time. To continue the same run, keep `--mix-long-views`, replace `--base-checkpoint` and its path with `--resume`, and set a new absolute stop point or omit `--stop-after`. Run a separate experiment with the default 4–16 view policy for comparison.
+
 ## Fixed checkpoint validation
 
 The [packaged XView3R manifest](src/xvggt/benchmarks/validation.yaml) contains 256 fixed 16-view sequences from each of MegaDepth `test`, KITTI `test`, and Metropolis `val`. Replay uses the listed views in order and the stored satellite source and crop. KITTI and Metropolis use 150 m crops. MegaDepth uses its saved 200–250 m crops. Validation uses deterministic 518 px preprocessing and no augmentation.
