@@ -13,6 +13,9 @@ from .geo_head import GeoHead
 from .projection import GeoTransform, project_to_satellite
 
 
+POINT_HEAD_IMAGES_PER_TRAINING_CHUNK = 8
+
+
 @dataclass(frozen=True)
 class XVGGTOutput:
     """Per-view camera and point predictions, plus per-scene geo transforms."""
@@ -63,8 +66,12 @@ class XVGGT(nn.Module):
         # The original forward disables CUDA autocast for the reconstruction heads.
         with torch.autocast(device_type=ground.device.type, enabled=False):
             camera_stages = tuple(self.camera_head(ground_layers))
+            checkpoint_points = self.training and torch.is_grad_enabled()
+            # The DPT head chunks along the view axis but allocates features for every scene in each chunk.
+            point_views_per_chunk = max(1, POINT_HEAD_IMAGES_PER_TRAINING_CHUNK // ground.shape[0]) if checkpoint_points else 8
             points, confidence = self.point_head(
-                ground_layers, images=ground, patch_start_idx=self.aggregator.patch_start_idx
+                ground_layers, images=ground, patch_start_idx=self.aggregator.patch_start_idx,
+                frames_chunk_size=point_views_per_chunk, checkpoint_chunks=checkpoint_points,
             )
 
         geo_stages = self.geo_head(layers[-1])

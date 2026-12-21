@@ -9,11 +9,13 @@
 
 
 import os
+from functools import partial
 from typing import List, Dict, Tuple, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 from .head_act import activate_head
 from .utils import create_uv_grid, position_grid_to_embed
 
@@ -117,7 +119,8 @@ class DPTHead(nn.Module):
         aggregated_tokens_list: List[torch.Tensor],
         images: torch.Tensor,
         patch_start_idx: int,
-        frames_chunk_size: int = 8,
+        frames_chunk_size: int | None = 8,
+        checkpoint_chunks: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """
         Forward pass through the DPT head, supports processing by chunking frames.
@@ -128,6 +131,7 @@ class DPTHead(nn.Module):
                 Used to separate patch tokens from other tokens (e.g., camera or register tokens).
             frames_chunk_size (int, optional): Number of frames to process in each chunk.
                 If None or larger than S, all frames are processed at once. Default: 8.
+            checkpoint_chunks: Recompute each chunk's activations during backward.
 
         Returns:
             Tensor or Tuple[Tensor, Tensor]:
@@ -135,10 +139,13 @@ class DPTHead(nn.Module):
                 - Otherwise: Tuple of (predictions, confidence) both with shape [B, S, 1, H, W]
         """
         B, S, _, H, W = images.shape
+        forward_chunk = self._forward_impl
+        if checkpoint_chunks and torch.is_grad_enabled():
+            forward_chunk = partial(checkpoint, forward_chunk, use_reentrant=False)
 
         # If frames_chunk_size is not specified or greater than S, process all frames at once
         if frames_chunk_size is None or frames_chunk_size >= S:
-            return self._forward_impl(aggregated_tokens_list, images, patch_start_idx)
+            return forward_chunk(aggregated_tokens_list, images, patch_start_idx)
 
         # Otherwise, process frames in chunks to manage memory usage
         assert frames_chunk_size > 0
@@ -152,12 +159,12 @@ class DPTHead(nn.Module):
 
             # Process batch of frames
             if self.feature_only:
-                chunk_output = self._forward_impl(
+                chunk_output = forward_chunk(
                     aggregated_tokens_list, images, patch_start_idx, frames_start_idx, frames_end_idx
                 )
                 all_preds.append(chunk_output)
             else:
-                chunk_preds, chunk_conf = self._forward_impl(
+                chunk_preds, chunk_conf = forward_chunk(
                     aggregated_tokens_list, images, patch_start_idx, frames_start_idx, frames_end_idx
                 )
                 all_preds.append(chunk_preds)

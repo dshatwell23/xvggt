@@ -99,6 +99,33 @@ class ModelTests(unittest.TestCase):
             self.assertTrue(torch.isfinite(parameter.grad).all())
             self.assertGreater(parameter.grad.abs().max().item(), 0)
 
+    def test_checkpointed_point_chunks_preserve_predictions_and_gradients(self):
+        head = tiny_model().point_head
+        scenes, views, start = 4, 7, 5
+        images = torch.rand(scenes, views, 3, IMAGE_SIZE, IMAGE_SIZE)
+        layers = tuple(torch.randn(scenes, views, start + 4, 2 * EMBED_DIM, requires_grad=True) for _ in range(4))
+        gradient_inputs = (*layers, *head.parameters())
+
+        def run(**kwargs):
+            points, confidence = head(list(layers), images, start, **kwargs)
+            total = points.square().mean() + confidence.mean()
+            return (points, confidence), torch.autograd.grad(total, gradient_inputs)
+
+        expected, expected_gradients = run()
+        images_per_allocation = []
+        hook = head.scratch.output_conv2.register_forward_pre_hook(
+            lambda _, inputs: images_per_allocation.append(inputs[0].shape[0])
+        )
+        try:
+            actual, actual_gradients = run(frames_chunk_size=2, checkpoint_chunks=True)
+        finally:
+            hook.remove()
+
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(actual_gradients, expected_gradients, atol=1e-6, rtol=1e-5)
+        self.assertEqual(max(images_per_allocation), 8)
+        self.assertGreater(len(images_per_allocation), 4)  # Recomputed chunks during backward.
+
     def test_role_order_for_two_scenes(self):
         ground_roles = torch.tensor([[[[10.0]], [[20.0]]]])
         satellite = torch.tensor([[[[30.0]]]])
