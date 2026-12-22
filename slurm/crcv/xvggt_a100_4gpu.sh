@@ -2,7 +2,7 @@
 #SBATCH --job-name=xvggt_a100_4gpu
 #SBATCH --output=slurm/logs/%j_xvggt_a100_4gpu.out
 #SBATCH -c 16
-#SBATCH --mem=128G
+#SBATCH --mem=144G
 #SBATCH --gres=gpu:4
 #SBATCH -p gpu
 #SBATCH -C "gmem80"
@@ -26,12 +26,15 @@ conda activate xvggt
 set -u
 export PYTHONPATH="$project_root/src${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
 
 megadepth_root=${XVGGT_MEGADEPTH_ROOT:-/home/da625117/datasets/aerialmd}
 kitti_root=${XVGGT_KITTI_ROOT:-/home/da625117/datasets/kitti_temp}
 metropolis_root=${XVGGT_METROPOLIS_ROOT:-/home/da625117/datasets/MapillaryMetropolis/processed}
 base_checkpoint=${XVGGT_BASE_CHECKPOINT:-/home/da625117/CrossView3D/checkpoints/vggt_1B_commercial.pt}
 output_dir=${XVGGT_OUTPUT_DIR:-runs/train/a100-4gpu-full}
+export TORCH_NCCL_TRACE_BUFFER_SIZE=2000 TORCH_NCCL_DUMP_ON_TIMEOUT=1
+export TORCH_FR_DUMP_TEMP_FILE="$output_dir/nccl_${SLURM_JOB_ID}_rank_"
 
 # Resume a requeued job from its committed checkpoint.
 source_args=(--base-checkpoint "$base_checkpoint")
