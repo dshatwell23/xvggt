@@ -1,9 +1,11 @@
 """Seeded native training requests and model-ready analytical supervision."""
 
 import argparse
+from collections.abc import Iterator
 from dataclasses import dataclass, fields
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
 from PIL import Image
@@ -26,6 +28,10 @@ from .training_sources import load_kitti_scenes, load_megadepth_scenes
 DATASETS = ("satmegadepth", "satkitti")
 CROP_RANGES_M = {"satmegadepth": (200.0, 250.0), "satkitti": (150.0, 250.0)}
 MAX_PROPOSALS = 16
+
+
+class _EmptyDepth(RuntimeError):
+    """A ground crop removed every supervised pixel in the selected views."""
 
 
 @dataclass(frozen=True)
@@ -135,7 +141,11 @@ class TrainingDataset(Dataset[TrainingBatch]):
         return {name: {count: len(scenes) for count, scenes in by_count.items()} for name, by_count in self._eligible.items()}
 
     def plan(self, request: TrainingRequest) -> TrainingPlan:
-        """Resolve one example without decoding RGB or depth pixels."""
+        """Resolve the first feasible satellite crop without decoding RGB or depth."""
+        return next(self._proposals(request))
+
+    def _proposals(self, request: TrainingRequest) -> Iterator[TrainingPlan]:
+        """Share one proposal budget across satellite placement and ground depth."""
         dataset = self.dataset_at(request.index)
         rng = np.random.default_rng(np.random.SeedSequence((self.seed, request.index, 0x524551)))
         views = int(rng.choice(self.default_counts)) if request.num_views is None else request.num_views
@@ -167,12 +177,19 @@ class TrainingDataset(Dataset[TrainingBatch]):
                 continue
             except Exception as exc:
                 raise RuntimeError(f"{dataset} {scene.scene_id}, request {request.index}: {exc}") from exc
-            return TrainingPlan(request, dataset, scene.scene_id, selection, crop, target_hw,
-                                sample_satellite_augmentation(seed), seed, attempt)
+            yield TrainingPlan(request, dataset, scene.scene_id, selection, crop, target_hw,
+                               sample_satellite_augmentation(seed), seed, attempt)
 
     def __getitem__(self, request: int | TrainingRequest) -> TrainingBatch:
         request = TrainingRequest(request) if isinstance(request, int) else request
-        return load_training_plan(self.plan(request))
+        for plan in self._proposals(request):
+            try:
+                return load_training_plan(plan)
+            except _EmptyDepth as exc:
+                attempt = plan.crop_retries + 1
+                if attempt == MAX_PROPOSALS:
+                    raise RuntimeError(f"{exc} Exhausted {MAX_PROPOSALS} proposals.") from exc
+                print(f"{exc} Retrying with proposal {attempt + 1}/{MAX_PROPOSALS}.", file=sys.stderr, flush=True)
 
 
 def _retry_seed(seed: int, attempt: int) -> int:
@@ -185,6 +202,8 @@ def load_training_plan(plan: TrainingPlan) -> TrainingBatch:
     """Decode and augment one resolved scene, keeping annotation provenance."""
     try:
         return _load_training_plan(plan)
+    except _EmptyDepth:
+        raise
     except Exception as exc:
         raise RuntimeError(f"{plan.dataset} {plan.scene_id}, request {plan.request.index}: {exc}") from exc
 
@@ -210,6 +229,11 @@ def _load_training_plan(plan: TrainingPlan) -> TrainingBatch:
         rng=np.random.default_rng(np.random.SeedSequence((plan.augmentation_seed, index))),
         horizontal_flip=aug.horizontal_flip,
     ) for index, (frame, pose) in enumerate(zip(selection.frames, camera_to_world, strict=True))]
+    if not any(view.depth_valid.any() for view in views):
+        raise _EmptyDepth(
+            f"{plan.dataset} {plan.scene_id}, request {plan.request.index}, V={len(views)}, "
+            f"seed={plan.augmentation_seed}: no valid depth after ground preprocessing."
+        )
 
     def stack(name: str) -> Tensor:
         return torch.from_numpy(np.stack([getattr(view, name) for view in views]))

@@ -9,7 +9,9 @@ from functools import partial
 import json
 import os
 from pathlib import Path
+import sys
 from time import perf_counter
+import traceback
 from uuid import uuid4
 
 import torch
@@ -248,11 +250,18 @@ def _run_updates(args, model, dataset, batches, roots, root, device, recipe, met
             if report_step and device.type == "cuda":
                 torch.cuda.synchronize(device)
                 torch.cuda.reset_peak_memory_stats(device)
-            loading = perf_counter()
-            batch = next(iterator)
-            data_wait = perf_counter() - loading
-            rates = recipe.rates(completed)
-            losses, norms = _training_step(wrapped, optimizer, clipping, batch, device, bf16=bf16, rates=rates)
+            try:
+                loading = perf_counter()
+                batch = next(iterator)
+                data_wait = perf_counter() - loading
+                rates = recipe.rates(completed)
+                losses, norms = _training_step(wrapped, optimizer, clipping, batch, device, bf16=bf16, rates=rates)
+            except Exception:
+                # Recover the scheduled IDs even if a worker failed before returning the batch.
+                requests = next(iter(batches.for_rank(rank, completed, update)))
+                examples = ", ".join(f"{dataset.dataset_at(req.index)} {req.index}" for req in requests)
+                print(f"[rank {rank}] Update {update} failed for examples {examples}", file=sys.stderr, flush=True)
+                raise
             completed = update
             if report_step:
                 report = _step_report(batch, losses, norms, rates, device, started, completed, data_wait_seconds=data_wait)
@@ -322,9 +331,13 @@ def main() -> None:
         dist.init_process_group("nccl" if device.type == "cuda" else "gloo", timeout=timedelta(minutes=60))
     try:
         _run(args, device, rank, world)
-    finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
+    except Exception:
+        # Graceful NCCL shutdown can block while peers are still waiting for this rank.
+        # Surface the original failure and let torchrun terminate the other processes.
+        print(f"[rank {rank}] Training failed\n{traceback.format_exc()}", file=sys.stderr, flush=True)
+        raise
+    if dist.is_initialized():
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

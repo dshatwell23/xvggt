@@ -1,7 +1,7 @@
 """CPU tests for update boundaries, distributed data cursors, and exact restart."""
 
 from collections import Counter
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -160,13 +160,16 @@ class TrainingTests(unittest.TestCase):
             def __init__(self, *, seed, **kwargs):
                 self.seed = seed
 
+            def dataset_at(self, index):
+                return ("satmegadepth", "satkitti")[index % 2]
+
             def __getitem__(self, request):
                 views = request.num_views
                 shape = (1, views, IMAGE_SIZE, IMAGE_SIZE)
                 generator = torch.Generator().manual_seed(request.index)
                 mask = torch.ones(shape, dtype=torch.bool)
                 points = torch.rand(*shape, 3, generator=generator)
-                source = ("satmegadepth", "satkitti")[request.index % 2]
+                source = self.dataset_at(request.index)
                 plan = SimpleNamespace(dataset=source, request=request)
                 return TrainingBatch(
                     torch.rand(1, views, 3, IMAGE_SIZE, IMAGE_SIZE, generator=generator),
@@ -220,8 +223,17 @@ class TrainingTests(unittest.TestCase):
                 ):
                     train.main()
 
+            with (
+                patch.object(FixtureDataset, "__getitem__", side_effect=RuntimeError("bad depth file")),
+                redirect_stderr(StringIO()) as errors,
+                self.assertRaisesRegex(RuntimeError, "bad depth file"),
+            ):
+                run("failed", ["--base-checkpoint", str(base)])
+            self.assertIn("[rank 0] Update 1 failed for examples satmegadepth 0", errors.getvalue())
+            self.assertIn("RuntimeError: bad depth file", errors.getvalue())
+
             run("straight", ["--base-checkpoint", str(base)])
-            with self.assertRaisesRegex(RuntimeError, "interrupted during validation"):
+            with redirect_stderr(StringIO()), self.assertRaisesRegex(RuntimeError, "interrupted during validation"):
                 run("restart", ["--base-checkpoint", str(base)], RuntimeError("interrupted during validation"))
             self.assertFalse((root / "restart/epochs/epoch-0001").exists())
             run("restart", ["--resume", "--stop-after", "3"])

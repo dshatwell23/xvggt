@@ -1,10 +1,12 @@
 """Training crop, source mix, and coupled augmentation checks on CPU."""
 
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -16,6 +18,62 @@ from xvggt.model.projection import project_to_satellite
 
 
 class TrainingDataTests(unittest.TestCase):
+    def test_empty_ground_depth_retries_within_the_crop_budget(self):
+        try:
+            from xvggt import training_data as data
+            from xvggt.datasets import Frame, GroundView, ViewSelection
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"cv2", "PIL", "yaml"}:
+                raise
+            self.skipTest("Install the xvggt train extra to test ground depth retries.")
+
+        pose = np.eye(4, dtype=np.float32)[:3]
+        k = np.eye(3, dtype=np.float32)
+        frames = tuple(Frame(str(i), Path(str(i)), Path("depth"), k, pose, np.zeros(2)) for i in range(4))
+        selection = ViewSelection(frames, Path("tile"), (512, 512), np.full((4, 2), 256.), 1.)
+        scene = Mock(scene_id="0070", view_capacity=4)
+        scene.select.return_value = selection
+        rgb = np.zeros((14, 28, 3), dtype=np.uint8)
+        points = np.ones_like(rgb, dtype=np.float32)
+        mask = np.ones((14, 28), dtype=bool)
+        valid = GroundView(rgb, mask.astype(np.float32), k, pose, points, mask, mask)
+        empty = GroundView(rgb, np.zeros_like(valid.depth_m), k, pose, points, ~mask, mask)
+        request = data.TrainingRequest(70651, 4, 0.5)
+        with (
+            patch.object(data, "load_megadepth_scenes", return_value=(scene,)),
+            patch.object(data, "load_kitti_scenes", return_value=(scene,)),
+            patch.object(data, "read_native_satellite_crop", return_value=rgb),
+            patch.object(data, "augment_satellite_colors", side_effect=lambda image, *_: image),
+            patch.object(data, "augment_ground_colors", side_effect=lambda image, *_: image),
+            patch.object(data, "load_ground_view") as read,
+            redirect_stderr(StringIO()) as errors,
+        ):
+            dataset = data.TrainingDataset(megadepth_root=Path(), kitti_root=Path(), samples=80000, seed=42, image_size=28)
+            initial = dataset.plan(request)
+            read.side_effect = ([empty] * 7 + [valid]) * 2
+            first, second = dataset[request], dataset[request]
+            plan, = first.plans
+            self.assertEqual(plan.crop_retries, 1)
+            self.assertEqual(plan.augmentation_seed, second.plans[0].augmentation_seed)
+            self.assertNotEqual(plan.augmentation_seed, initial.augmentation_seed)
+            self.assertEqual((plan.scene_id, plan.request, plan.target_hw), ("0070", request, (14, 28)))
+            self.assertEqual(first.depth_valid.sum().item(), mask.size)
+            self.assertIn("request 70651", errors.getvalue())
+
+            scene.select.reset_mock()
+            scene.select.side_effect = [InfeasibleCrop("outside tile")] + [selection] * 15
+            read.side_effect = None
+            read.return_value = empty
+            with self.assertRaisesRegex(RuntimeError, "70651.*Exhausted 16"):
+                dataset[request]
+            self.assertEqual(scene.select.call_count, 16)
+
+            scene.select.side_effect = None
+            read.side_effect = OSError("bad depth file")
+            with self.assertRaisesRegex(RuntimeError, "70651.*bad depth file"):
+                dataset[request]
+            self.assertEqual(scene.select.call_count, 17)
+
     def test_stitched_jpeg_crop_validates_metadata_and_preserves_native_pixels(self):
         try:
             from PIL import Image
