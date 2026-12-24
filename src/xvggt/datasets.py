@@ -13,6 +13,7 @@ from PIL.JpegImagePlugin import JpegImageFile
 import torch
 from torch import Tensor
 
+from .dataset_io import read_npz, retry_dataset_read
 from .geometry import SquareSatelliteCrop
 from .manifest import Episode
 from .preprocessing import prepare_ground_image
@@ -60,6 +61,7 @@ class GroundView:
 
 
 @lru_cache(maxsize=8)
+@retry_dataset_read
 def _read_metadata(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -77,18 +79,25 @@ def load_megadepth_selection(root: Path, scene_id: str, view_ids: tuple[str, ...
     frames = []
     for stem in view_ids:
         path = _asset(base, f"{stem}.npz")
-        with np.load(path, allow_pickle=False) as camera:
-            matrix = np.asarray(camera["cam2world"], dtype=np.float32)
-            intrinsics = np.asarray(camera["intrinsics"], dtype=np.float32)
-            gps = np.asarray(camera["gps"], dtype=np.float64)
+        matrix, intrinsics, gps = read_npz(path, "cam2world", "intrinsics", "gps")
+        matrix = np.asarray(matrix, dtype=np.float32)
+        intrinsics = np.asarray(intrinsics, dtype=np.float32)
+        gps = np.asarray(gps, dtype=np.float64)
         if matrix.shape != (4, 4) or intrinsics.shape != (3, 3) or gps.shape != (2,):
             raise ValueError(f"Malformed camera metadata in {path}.")
         frames.append(Frame(stem, _asset(base, f"{stem}.jpg"), _asset(base, f"{stem}.exr"), intrinsics, matrix[:3], gps))
     directory = _asset(root / "sat", scene_id)
-    latlon = np.load(directory / "stitched_z20_latlon.npy", mmap_mode="r", allow_pickle=False)
-    pixels, gsd = _megadepth_satellite_geometry(np.stack([frame.gps for frame in frames]), latlon)
+    gps = np.stack([frame.gps for frame in frames])
+    size, pixels, gsd = _read_megadepth_map(directory / "stitched_z20_latlon.npy", gps)
+    return ViewSelection(tuple(frames), directory / "stitched_z20.jpg", size, pixels, gsd)
+
+
+@retry_dataset_read
+def _read_megadepth_map(path: Path, gps: np.ndarray) -> tuple[tuple[int, int], np.ndarray, float]:
+    latlon = np.load(path, mmap_mode="r", allow_pickle=False)
+    pixels, gsd = _megadepth_satellite_geometry(gps, latlon)
     height, width = latlon.shape[:2]
-    return ViewSelection(tuple(frames), directory / "stitched_z20.jpg", (width, height), pixels, gsd)
+    return (width, height), pixels, gsd
 
 
 def _megadepth_satellite_geometry(gps: np.ndarray, latlon: np.ndarray) -> tuple[np.ndarray, float]:
@@ -120,6 +129,7 @@ def _haversine(first: np.ndarray, second: np.ndarray) -> float:
     return float(2 * 6_371_008.8 * np.arcsin(np.sqrt(value)))
 
 
+@retry_dataset_read
 def read_native_satellite_crop(
     path: Path, source_wh: tuple[int, int], crop: SquareSatelliteCrop, *, stitched_jpeg: bool,
 ) -> np.ndarray:
@@ -137,13 +147,14 @@ def read_native_satellite_crop(
         return np.asarray(image.crop((x, y, x + side, y + side)).convert("RGB"))
 
 
+@retry_dataset_read
 def _read_depth(path: Path) -> np.ndarray:
-    if not path.is_file():
-        raise FileNotFoundError(path)
     exr = path.suffix.lower() == ".exr"
     if exr:
         os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
-    raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    # OpenCV's imread hides filesystem errors behind the same result as corrupt data.
+    encoded = np.frombuffer(path.read_bytes(), dtype=np.uint8)
+    raw = cv2.imdecode(encoded, cv2.IMREAD_UNCHANGED) if encoded.size else None
     if raw is None:
         raise ValueError(f"Could not decode depth {path}.")
     depth = raw[..., 0] if raw.ndim == 3 else raw
@@ -156,14 +167,19 @@ def _read_depth(path: Path) -> np.ndarray:
     return depth
 
 
+@retry_dataset_read
+def _read_rgb(path: Path) -> np.ndarray:
+    with Image.open(path) as image:
+        return np.asarray(image.convert("RGB"))
+
+
 def load_ground_view(
     rgb_path: Path, depth_path: Path, intrinsics: np.ndarray, rotation: np.ndarray, centre: np.ndarray,
     target_hw: tuple[int, int], *, rng: np.random.Generator | None = None,
     horizontal_flip: bool = False,
 ) -> GroundView:
     """Read RGB/depth, apply calibrated image transforms, and unproject depth."""
-    with Image.open(rgb_path) as image:
-        rgb = np.asarray(image.convert("RGB"))
+    rgb = _read_rgb(rgb_path)
     rgb, depth, k, content = prepare_ground_image(
         rgb, _read_depth(depth_path), intrinsics, target_hw,
         rng=rng, horizontal_flip=horizontal_flip,
@@ -247,27 +263,34 @@ def _satellite_camera_pixels(episode: Episode, source: dict, selected: list[dict
     return (centres - top_left) / extent * (size - 1)
 
 
+@retry_dataset_read
+def _read_episode_tile(path: Path, episode: Episode, source: dict, selected: list[dict]) -> tuple[np.ndarray, np.ndarray]:
+    crop = episode.crop
+    x0, y0 = crop.origin_xy
+    x1, y1 = x0 + crop.native_side_px, y0 + crop.native_side_px
+    with Image.open(path) as image:
+        width, height = image.size
+        if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+            raise ValueError(f"Stored crop {(x0, y0, x1, y1)} exceeds tile {path} of size {image.size}.")
+        pixels = _satellite_camera_pixels(episode, source, selected, image.size)
+        if not np.isfinite(pixels).all() or (pixels < -1e-3).any() or (pixels > np.array(image.size) - 1 + 1e-3).any():
+            raise ValueError(f"Annotated camera positions exceed the native satellite tile {path}.")
+        tile = image.convert("RGB").crop((x0, y0, x1, y1))
+        size = crop.output_side_px
+        satellite = np.array(tile.resize((size, size), resample=Image.Resampling.BICUBIC))
+
+    return satellite, pixels
+
+
 def load_episode(root: Path, episode: Episode) -> EvaluationSample:
     """Load the stored tile, crop, and all views in exact manifest order."""
     if episode.dataset == "satmegadepth":
         return _load_megadepth_episode(root, episode)
     read_metadata = _kitti_metadata if episode.dataset == "satkitti" else _metropolis_metadata
     records, tile_path, source, selected = read_metadata(root, episode)
+    satellite, pixels = _read_episode_tile(_asset(root, tile_path), episode, source, selected)
     crop = episode.crop
-    x0, y0 = crop.origin_xy
-    x1, y1 = x0 + crop.native_side_px, y0 + crop.native_side_px
-    with Image.open(_asset(root, tile_path)) as image:
-        width, height = image.size
-        if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
-            raise ValueError(f"Stored crop {(x0, y0, x1, y1)} exceeds tile {tile_path} of size {image.size}.")
-        pixels = _satellite_camera_pixels(episode, source, selected, image.size)
-        if not np.isfinite(pixels).all() or (pixels < -1e-3).any() or (pixels > np.array(image.size) - 1 + 1e-3).any():
-            raise ValueError(f"Annotated camera positions exceed the native satellite tile {tile_path}.")
-        tile = image.convert("RGB").crop((x0, y0, x1, y1))
-        size = crop.output_side_px
-        satellite = np.array(tile.resize((size, size), resample=Image.Resampling.BICUBIC))
-
-    views = [_ground_view(_asset(root, rgb), _asset(root, depth), frame, k, size)
+    views = [_ground_view(_asset(root, rgb), _asset(root, depth), frame, k, crop.output_side_px)
              for frame, k, rgb, depth in records]
     return _evaluation_sample(views, satellite, pixels, crop, tile_path)
 

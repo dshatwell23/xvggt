@@ -7,11 +7,18 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from .dataset_io import read_npz, retry_dataset_read
 from .datasets import Frame, ViewSelection, _asset, _read_metadata, kitti_camera_pixels, load_megadepth_selection
 
 
 MEGADEPTH_NEIGHBORHOOD_M = 80.0
 KITTI_GSD_M_PER_PX = 0.2
+
+
+@retry_dataset_read
+def _read_tile_size(path: Path) -> tuple[int, int]:
+    with Image.open(path) as image:
+        return image.size
 
 
 @dataclass(frozen=True)
@@ -41,8 +48,7 @@ class KITTIScene:
         ) for index, frame in zip(indices, selected, strict=True))
         source = selected[views // 2]
         tile = _asset(self.root / "sat/data", source["sat"])
-        with Image.open(tile) as image:
-            size = image.size
+        size = _read_tile_size(tile)
         pixels = kitti_camera_pixels(source["gps"], [frame.gps for frame in frames], size)
         return ViewSelection(frames, tile, size, pixels, KITTI_GSD_M_PER_PX)
 
@@ -74,9 +80,15 @@ def _selected_scenes(native: tuple[str, ...], requested: tuple[str, ...] | None)
     return tuple(sorted(requested))
 
 
+@retry_dataset_read
+def _kitti_scene_ids(path: Path) -> tuple[str, ...]:
+    # iterdir propagates directory read errors that glob can silently suppress.
+    return tuple(sorted(file.stem for file in path.iterdir() if file.suffix == ".json"))
+
+
 def load_kitti_scenes(root: Path, requested: tuple[str, ...] | None = None) -> tuple[KITTIScene, ...]:
     directory = root / "sequences/train"
-    native = tuple(sorted(file.stem for file in directory.glob("*.json")))
+    native = _kitti_scene_ids(directory)
     if not native:
         raise FileNotFoundError(f"No native KITTI training scene metadata in {directory}.")
     scenes = []
@@ -91,18 +103,27 @@ def load_kitti_scenes(root: Path, requested: tuple[str, ...] | None = None) -> t
     return tuple(scenes)
 
 
+@retry_dataset_read
+def _read_split(path: Path) -> set[str]:
+    return set(path.read_text().split())
+
+
+@retry_dataset_read
+def _read_stems(path: Path) -> tuple[str, ...]:
+    with path.open(newline="") as stream:
+        return tuple(row[0].strip() for row in csv.reader(stream) if row and row[0].strip())
+
+
 def load_megadepth_scenes(root: Path, requested: tuple[str, ...] | None = None) -> tuple[MegaDepthScene, ...]:
     split_dir = root / "splits"
-    blacklist = set((split_dir / "blacklist.txt").read_text().split())
-    native = tuple(sorted(set((split_dir / "train.txt").read_text().split()) - blacklist))
+    blacklist = _read_split(split_dir / "blacklist.txt")
+    native = tuple(sorted(_read_split(split_dir / "train.txt") - blacklist))
     scenes = []
     for scene in _selected_scenes(native, requested):
         directory = root / "pose_scores" / scene
-        with (directory / "stems_ground.csv").open(newline="") as stream:
-            stems = tuple(row[0].strip() for row in csv.reader(stream) if row and row[0].strip())
+        stems = _read_stems(directory / "stems_ground.csv")
         path = directory / "pose_scores.npz"
-        with np.load(path, allow_pickle=False) as scores:
-            ranked, distances = scores["gg_ranking"], scores["gg_dists"]
+        ranked, distances = read_npz(path, "gg_ranking", "gg_dists")
         if not stems or len(stems) != len(set(stems)) or ranked.shape != distances.shape or ranked.ndim != 2 or ranked.shape[0] != len(stems):
             raise ValueError(f"Inconsistent ground stems and pose score arrays in {directory}.")
         if not np.issubdtype(ranked.dtype, np.integer) or ((ranked < -1) | (ranked >= len(stems))).any():
