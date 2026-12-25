@@ -12,7 +12,7 @@ from torch import distributed as dist
 
 from .evaluate import EpisodeObserver, _file_sha256, _summarize, _write_reports, evaluate_episodes
 from .manifest import Episode, NUM_VIEWS, VALIDATION_MANIFEST_SHA256, VALIDATION_PER_DATASET, VALIDATION_SPLITS, load_validation_manifest
-from .model.checkpoints import load_trained_weights
+from .model.checkpoints import load_model
 from .model.network import XVGGT
 
 
@@ -121,13 +121,12 @@ def main() -> None:
     }
     checkpoint = args.checkpoint.resolve(strict=True)
     print(f"Loading checkpoint {checkpoint}", flush=True)
-    model = XVGGT()
-    load_trained_weights(model, checkpoint)
+    model = load_model(checkpoint)
     model.to(args.device)
     rows, summary = validate(model, roots, device=args.device, limit_per_dataset=args.limit_per_dataset)
     summary.update(
         dataset_roots={name: str(path) for name, path in roots.items()},
-        checkpoint=str(checkpoint), checkpoint_sha256=_file_sha256(checkpoint),
+        model_version=model.version, checkpoint=str(checkpoint), checkpoint_sha256=_file_sha256(checkpoint),
         image_side_px=model.image_size, torch_version=str(torch.__version__),
         device=torch.cuda.get_device_name() if args.device == "cuda" else "cpu",
         inference_precision="fp16 autocast" if args.device == "cuda" else "fp32",

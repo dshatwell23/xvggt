@@ -13,7 +13,7 @@ import torch
 from .datasets import EvaluationSample, load_episode
 from .manifest import BENCHMARK_SIZE, MANIFEST_HASHES, Episode, load_benchmark
 from .metrics import MIN_TRANSLATION_BASELINE_M, POSE_THRESHOLDS_DEG, score_episode
-from .model.checkpoints import load_trained_weights
+from .model.checkpoints import load_model
 from .model.network import XVGGT, XVGGTOutput
 
 
@@ -67,7 +67,8 @@ def evaluate_episodes(
             try:
                 sample = load_episode(roots[dataset], episode)
                 with torch.autocast(device_type, dtype=torch.float16, enabled=device_type == "cuda"):
-                    output = model(sample.ground.to(device), sample.satellite.to(device))
+                    gsd = torch.tensor([episode.crop.output_gsd_m_per_px], device=device)
+                    output = model(sample.ground.to(device), sample.satellite.to(device), satellite_gsd=gsd)
                 with torch.autocast(device_type, enabled=False):
                     metrics = score_episode(output, sample, episode.crop)
                 if on_episode is not None:
@@ -122,13 +123,12 @@ def main() -> None:
         raise RuntimeError("CUDA is unavailable. Run in a GPU allocation or use --device cpu.")
     root = args.dataset_root.resolve(strict=True)
     checkpoint = args.checkpoint.resolve(strict=True)
-    model = XVGGT()
     print(f"Loading checkpoint {checkpoint}", flush=True)
-    load_trained_weights(model, checkpoint)
+    model = load_model(checkpoint)
     rows = evaluate(model, args.dataset, root, device=args.device, limit=args.limit)
     summary = {
         "protocol": PROTOCOL,
-        "dataset": args.dataset,
+        "dataset": args.dataset, "model_version": model.version,
         "dataset_root": str(root),
         "benchmark_size": BENCHMARK_SIZE,
         "sequences_evaluated": len(rows),

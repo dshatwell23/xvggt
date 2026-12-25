@@ -27,7 +27,7 @@ GIB = 1024 ** 3
 def _measure(args, model, device, report):
     dataset = TrainingDataset(
         megadepth_root=Path(report["dataset_roots"]["satmegadepth"]), kitti_root=Path(report["dataset_roots"]["satkitti"]),
-        samples=args.steps * args.scenes, seed=args.seed, image_size=model.image_size,
+        version=args.version, samples=args.steps * args.scenes, seed=args.seed, image_size=model.image_size,
     )
     batches = TrainingBatches(dataset, updates=args.steps, world_size=1, ground_budget=args.views * args.scenes,
                               max_scenes=args.scenes, fixed_views=args.views)
@@ -73,6 +73,7 @@ def _summarize(report):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", choices=("v1", "v2"), default="v1")
     parser.add_argument("--megadepth-root", required=True, type=Path)
     parser.add_argument("--kitti-root", required=True, type=Path)
     parser.add_argument("--base-checkpoint", required=True, type=Path, help="Vanilla VGGT weights")
@@ -101,9 +102,9 @@ def main() -> None:
         raise ValueError(f"Expected a vanilla VGGT checkpoint file at {base}.")
     args.output_dir.mkdir(parents=True, exist_ok=False)
     torch.manual_seed(args.seed)
-    model = XVGGT()
+    model = XVGGT(version=args.version)
     report = {
-        "status": "fit", "device": args.device, "torch_version": str(torch.__version__), "seed": args.seed,
+        "model_version": model.version, "status": "fit", "device": args.device, "torch_version": str(torch.__version__), "seed": args.seed,
         "loader_workers": args.workers, "precision": "bf16" if args.device == "cuda" else "fp32",
         "image_side_px": model.image_size, "dataset_roots": roots, "base_checkpoint": str(base),
         "views_per_scene": args.views, "scenes_per_update": args.scenes,

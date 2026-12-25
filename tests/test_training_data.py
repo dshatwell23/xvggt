@@ -1,6 +1,7 @@
 """Training crop, source mix, and coupled augmentation checks on CPU."""
 
 from contextlib import redirect_stderr
+from dataclasses import replace
 from io import StringIO
 import json
 from pathlib import Path
@@ -73,6 +74,57 @@ class TrainingDataTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "70651.*bad depth file"):
                 dataset[request]
             self.assertEqual(scene.select.call_count, 17)
+
+    def test_v2_masks_follow_each_rgb_layout_and_only_gate_dense_map_loss(self):
+        try:
+            from PIL import Image
+            from xvggt import training_data as data
+            from xvggt.datasets import Frame, ViewSelection
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"cv2", "PIL", "yaml"}:
+                raise
+            self.skipTest("Install the xvggt train extra to test sky masks.")
+
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(data, "augment_satellite_colors", side_effect=lambda image, *_: image),
+            patch.object(data, "augment_ground_colors", side_effect=lambda image, *_: image),
+        ):
+            root = Path(folder)
+            Image.new("RGB", (64, 64)).save(root / "map.jpg")
+            Image.fromarray(np.full((56, 56), 256, dtype=np.uint16)).save(root / "depth.png")
+            k = np.array([[50, 0, 28], [0, 50, 28], [0, 0, 1]], dtype=np.float32)
+            sky = np.zeros((56, 56), dtype=np.uint8)
+            sky[:, :28] = 255
+            samples = []
+            for name, image, relative in (
+                ("satmegadepth", "processed/0058/a.jpg", "0058/a.png"),
+                ("satkitti", "raw/data/drive/b.png", "raw/data/drive/b.png"),
+            ):
+                rgb = root / image
+                rgb.parent.mkdir(parents=True)
+                Image.new("RGB", (56, 56)).save(rgb)
+                frame = Frame("test", rgb, root / "depth.png", k, np.eye(4, dtype=np.float32)[:3], np.zeros(2))
+                selected = ViewSelection((frame,), root / "map.jpg", (64, 64), np.array([[32., 32.]]), 0.5)
+                crop = data.CropPlan(SquareSatelliteCrop((4, 4), 56, 0.5, 28), 28., (32., 32.), 1)
+                plan = data.TrainingPlan(data.TrainingRequest(0), name, "scene", selected, crop,
+                                         (14, 28), SatelliteAugmentation(horizontal_flip=True), 42, 0)
+                original = data.load_training_plan(plan)
+                mask_path = root / "sky_masks/skyseg_xvggt_v1" / relative
+                mask_path.parent.mkdir(parents=True)
+                Image.fromarray(sky).save(mask_path)
+                sample = data.load_training_plan(replace(plan, mask_dataset_root=root))
+                samples.append(sample)
+                self.assertTrue(torch.equal(original.depth_valid, sample.depth_valid))
+                self.assertTrue(torch.equal(original.points_camera0, sample.points_camera0))
+                # The left half was sky before the horizontal flip. Padding is excluded.
+                self.assertTrue(sample.dense_target_valid[0, 0, 7:21, :10].all())
+                self.assertFalse(sample.dense_target_valid[..., -10:].any())
+                self.assertFalse(sample.dense_target_valid[..., :7, :].any())
+            batch = data.collate_training_batches(samples).to("cpu")
+            torch.testing.assert_close(batch.satellite_gsd, torch.ones(2))
+            with self.assertRaisesRegex(ValueError, "Cannot mix"):
+                data.collate_training_batches([original, samples[0]])
 
     def test_stitched_jpeg_crop_validates_metadata_and_preserves_native_pixels(self):
         try:

@@ -1,6 +1,18 @@
 # X-VGGT
 
-X-VGGT jointly processes ground photos and one satellite crop to reconstruct the ground scene and predict its alignment to the crop. This checkout includes the direct-regression model, a resumable trainer, the public KITTI and Metropolis evaluator, and the historical Metropolis replay. See the [implementation plan](.codex/implementation/IMPLEMENTATION_PLAN.md) for verification status.
+X-VGGT jointly processes ground photos and one satellite crop to reconstruct the ground scene and predict its alignment to the crop. This checkout includes the direct-regression model, a resumable trainer, the public KITTI and Metropolis evaluator, and the historical Metropolis replay.
+
+## Model versions
+
+| | v1 (default) | v2 (post-paper experiment) |
+|---|---|---|
+| Protocol | Paper architecture and loss recipe, with analytical labels and the shared crop protocol | Same direct-regression backbone and schedule with revised alignment supervision |
+| Gravity | Predicted directly | Learned correction to the mean camera-up direction |
+| Satellite resolution | Used for geometry and scoring | Also provided to the satellite token in the GeoHead |
+| Camera alignment | Per-camera location | Trajectory centroid and all pairwise displacements |
+| Training data | MegaDepth and KITTI | Same samples, plus offline sky masks for the projected point loss |
+
+Both start independently from the same vanilla VGGT weights. Both use Metropolis only for validation and evaluation. The v2 experiment has no established performance advantage yet. The public and validation protocol names identify the scoring rules and are shared across model versions.
 
 ## Install and test
 
@@ -26,16 +38,16 @@ Install with `python -m pip install -e '.[eval]'` to run the public evaluator an
 ```python
 import torch
 
-from xvggt import XVGGT
-from xvggt.model.checkpoints import load_trained_weights
+from xvggt.model.checkpoints import load_model
 
-model = XVGGT().eval()
-load_trained_weights(model, checkpoint_path)
-model.to(device)
-
+model = load_model(checkpoint_path).to(device).eval()
+# Example for one 150 m satellite crop resized to 518 x 518.
+gsd = torch.tensor([150.0 / 518], device=device)
 with torch.inference_mode():
-    output = model(ground_rgb.to(device), satellite_rgb.to(device))
+    output = model(ground_rgb.to(device), satellite_rgb.to(device), satellite_gsd=gsd)
 ```
+
+Construct a fresh model with `XVGGT(version="v1")` or `XVGGT(version="v2")` from `xvggt`. The default `XVGGT()` still accepts `model(ground, satellite)`. v1 ignores `satellite_gsd`. v2 requires a positive finite tensor of shape `[B]` in metres per **resized** satellite pixel. Divide each effective crop side in metres by its output width. Both evaluation commands infer the version from the checkpoint and supply the correct scale from each saved crop.
 
 Supply preprocessed floating-point RGB in `[0,1]`, with ground shape `[B,V,3,518,518]` and satellite shape `[B,3,518,518]`. `output` contains OpenCV world-to-camera poses, camera intrinsics, point maps in the first camera’s local frame, and projected camera and point locations in normalized y-up satellite coordinates. `load_trained_weights` accepts the original training archive or a plain X-VGGT state dict. Fresh training uses `initialize_from_vggt` with vanilla VGGT weights.
 
@@ -130,19 +142,61 @@ python -m xvggt.training_data \
 
 This prints native view-count eligibility, sampled frame IDs, crop sizes, augmentation, and supervision coverage. Add `--megadepth-scene 0058 --kitti-scene 2011_09_26_0002 --aspect-ratio 0.6` to replay the local four-view checks. The Python entry point is `xvggt.training_data.TrainingDataset`. Use `collate_training_batches` with a DataLoader and group requests by view count for batches with multiple scenes.
 
+For v2 add `--version v2` to `xvggt.training_data`, `xvggt.profile_training`, and `xvggt.train` (including resume). v2 expects source-resolution SkySeg PNGs with 255 for sky and 0 for other pixels.
+
+- MegaDepth uses `<megadepth-root>/sky_masks/skyseg_xvggt_v1/<scene>/<stem>.png`.
+- KITTI uses `<kitti-root>/sky_masks/skyseg_xvggt_v1/raw/data/<frame rgb path with .png suffix>`.
+
+The masks follow the RGB flip, crop, resize and padding. Missing or mismatched masks fail training. Neither version needs masks for inference, validation or public evaluation.
+
 ## Training objective
 
-The clean loss uses the original experiment's weights, with `5` for VGGT camera reconstruction and `1` each for VGGT point reconstruction, transform parameters, dense satellite projection, and camera-center satellite projection. Transform and dense supervision use the analytical targets. Camera-center satellite supervision uses the annotated map locations. The loss returns the objective and the individual terms as FP32 scalars.
+The v1 loss uses the original experiment's weights, with `5` for VGGT camera reconstruction and `1` each for VGGT point reconstruction, transform parameters, dense satellite projection, and camera-center satellite projection. Transform and dense supervision use the analytical targets. Camera-center satellite supervision uses the annotated map locations. The loss returns the objective and the individual terms as FP32 scalars.
 
 ```python
 from xvggt.training.losses import compute_training_losses
 
-predictions = model(batch.ground, batch.satellite)
+predictions = model(batch.ground, batch.satellite, satellite_gsd=batch.satellite_gsd)
 losses = compute_training_losses(predictions, batch)
 losses["objective"].backward()
 ```
 
 `batch` is a `TrainingBatch` on the same device as `model`. The CPU loss tests cover the weights, sparse supervision, outlier filtering, and gradient paths through the heads.
+
+v2 uses the following objective. The camera and projected point errors are normalized by the effective side length of the crop.
+
+```text
+5 × VGGT camera + VGGT point
++ camera centroid + relative camera displacements + projected points
++ gravity cosine error + 5 × absolute log-scale error
+```
+
+The final GeoHead output receives alignment supervision. Yaw and translation learn through projected camera and point errors. Gradients flow through the sum of the four refinements, while each step conditions on a detached previous estimate. The camera-up prior is detached and its correction starts at zero. The log-GSD embedding also starts with zero output.
+
+v2 checks camera supervision per frame and averages the VGGT point losses per eligible scene. Surface normals use spatial neighbours within each view. The projected point loss uses depth-valid non-sky pixels, including those whose analytical targets fall outside the satellite crop. Reconstruction retains its own depth mask. Validation uses the same in-crop metric for both versions.
+
+## Four-A100 training on CRCV
+
+After a single-GPU smoke test, choose one launcher from the repository root on the login node. Both request four 80 GB GPUs, 16 CPUs and 144 GB RAM. The shared launcher verifies the A100 devices. It uses the `xvggt` environment, the expandable CUDA allocator, NCCL tracing and two workers per GPU.
+
+```sh
+cd ~/xvggt
+mkdir -p slurm/logs
+
+# Fresh v1 run in runs/train/a100-4gpu-full
+sbatch slurm/crcv/xvggt_a100_4gpu.sh
+
+# Fresh v2 run in runs/train/v2-a100-4gpu-full
+sbatch slurm/crcv/xvggt_v2_a100_4gpu.sh
+```
+
+Both launchers use `/home/da625117/CrossView3D/checkpoints/vggt_1B_commercial.pt` for fresh runs. Use a new output directory for each experiment. To resume, append `--resume` to the matching launcher and keep the same directory. For example, if you chose a custom v2 directory, resume with
+
+```sh
+XVGGT_OUTPUT_DIR=runs/train/my-v2-run sbatch slurm/crcv/xvggt_v2_a100_4gpu.sh --resume
+```
+
+Both runs use seed 42 and 80,000 updates with validation every 4,000 updates. The GeoHead and satellite tokens train first. The last four global blocks begin warming up after 8,000 updates and the remaining pretrained layers after 32,000. Each GPU has a budget of 32 ground images and up to six scenes. One update in ten uses 24–32 ground views, the others use 4–16.
 
 ## Stage 5 training smoke on CRCV
 
@@ -166,7 +220,11 @@ python -m xvggt.train "${train_args[@]}" --output-dir runs/train/a100-smoke \
 python -m xvggt.train "${train_args[@]}" --output-dir runs/train/a100-smoke --resume
 ```
 
+For a v2 smoke run, add `--version v2` to both commands and change both output paths to `runs/train/v2-a100-smoke`. The smoke run uses the same v2 masks and objective as full training.
+
 The reference schedule uses 20 epochs of 4,000 updates, BF16 autocast on CUDA, AdamW with weight decay `0.05`, and a separate L2 gradient cap of `1.0` for the aggregator and each of the three heads. All ranks take one optimizer step on the mean of the rank-local objectives. The seeded sampler uses one shared view count per update. The reference batch size per rank is `floor(32 / ground_views)` before an optional scene cap, and each scene adds one satellite image. The six-update smoke uses a compressed schedule and validates one saved sequence per dataset.
+
+New epoch archives store `model_version` and `model` (the state dict). `load_model` also accepts legacy archives and plain weights. The trainer rejects cross-version resumes. Existing unversioned runs resume as v1.
 
 The run directory holds `run.json`, `steps.jsonl`, the latest `resume.pt`, and per-epoch validation reports and `model.pt` weights under `epochs/`. `resume.pt` records the completed update count, next global request, optimizer moments, and each rank's RNG state. `--checkpoint-every` defaults to 1,000 updates, with additional saves at epoch boundaries and a requested stop. For resume, use the same dataset, sampling, precision, and rank settings. `best.json` points to the earliest lowest score among complete validation passes. `final.json` points to the last epoch's weights. Smoke validation leaves model selection unset.
 

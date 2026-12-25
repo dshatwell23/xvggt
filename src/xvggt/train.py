@@ -49,7 +49,7 @@ def _training_step(model, optimizer, clipping, batch, device, *, bf16: bool, rat
         group["lr"] = rates[group["name"]]
     batch = batch.to(device, non_blocking=device.type == "cuda")
     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
-        output = model(batch.ground, batch.satellite)
+        output = model(batch.ground, batch.satellite, satellite_gsd=batch.satellite_gsd)
     losses = compute_training_losses(output, batch)
     losses["objective"].backward()
     norms = {
@@ -157,16 +157,16 @@ def _run(args, device: torch.device, rank: int, world: int) -> None:
     # Each rank keeps the whole request catalog and decodes only its assigned requests.
     train_scenes = (tuple(args.megadepth_scene or ()), tuple(args.kitti_scene or ()))
     torch.manual_seed(args.seed)
-    model = XVGGT()
+    model = XVGGT(version=args.version)
     dataset = TrainingDataset(
         megadepth_root=roots["satmegadepth"], kitti_root=roots["satkitti"], seed=args.seed, image_size=model.image_size,
-        samples=recipe.total_updates * world * (args.ground_image_budget // 4),
+        version=args.version, samples=recipe.total_updates * world * (args.ground_image_budget // 4),
         megadepth_scenes=train_scenes[0] or None, kitti_scenes=train_scenes[1] or None,
     )
     batches = TrainingBatches(dataset, updates=recipe.total_updates, world_size=world, ground_budget=args.ground_image_budget,
                               max_scenes=max_scenes, fixed_views=views, mix_long_views=args.mix_long_views)
     settings = {
-        "schedule": asdict(recipe), "seed": args.seed, "world_size": world, "device_type": device.type,
+        "model_version": args.version, "schedule": asdict(recipe), "seed": args.seed, "world_size": world, "device_type": device.type,
         "precision": "bf16" if bf16 else "fp32", "torch_version": str(torch.__version__), "image_size": model.image_size,
         "trainable_parameters": sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad),
         "dataset_roots": {name: str(path) for name, path in roots.items()},
@@ -191,7 +191,8 @@ def _run(args, device: torch.device, rank: int, world: int) -> None:
         if world > 1:
             dist.barrier()
         metadata = json.loads((root / "run.json").read_text(encoding="utf-8"))
-        previous = metadata["settings"]
+        # Original run.json files predate the model_version field.
+        previous = {"model_version": "v1", **metadata["settings"]}
         if previous != settings:
             missing = object()
             changed = sorted(key for key in previous.keys() | settings.keys()
@@ -290,6 +291,7 @@ def _run_updates(args, model, dataset, batches, roots, root, device, recipe, met
 @record
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", choices=("v1", "v2"), default="v1")
     parser.add_argument("--megadepth-root", required=True, type=Path)
     parser.add_argument("--kitti-root", required=True, type=Path)
     parser.add_argument("--metropolis-root", required=True, type=Path)

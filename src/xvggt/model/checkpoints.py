@@ -9,7 +9,7 @@ from torch import Tensor, nn
 from .network import XVGGT
 
 
-def read_model_state(path: str | Path) -> dict[str, Tensor]:
+def _read_checkpoint(path: str | Path) -> tuple[str, dict[str, Tensor]]:
     """Read model tensors from a plain state dict or the original trainer archive."""
     # Map the archive so unused optimizer slots do not occupy process memory.
     archive = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
@@ -21,8 +21,23 @@ def read_model_state(path: str | Path) -> dict[str, Tensor]:
     ):
         raise ValueError("Expected a non-empty model state dict containing only named tensors.")
     if all(key.startswith("module.") for key in state):
-        return {key.removeprefix("module."): value for key, value in state.items()}
-    return dict(state)
+        state = {key.removeprefix("module."): value for key, value in state.items()}
+    detected = "v2" if any(key.startswith("geo_head.gsd_embedding.") for key in state) else "v1"
+    if archive.get("model_version", detected) != detected:
+        raise ValueError("Checkpoint model_version disagrees with the satellite GSD parameters.")
+    return detected, dict(state)
+
+
+def read_model_state(path: str | Path) -> dict[str, Tensor]:
+    return _read_checkpoint(path)[1]
+
+
+def load_model(path: str | Path) -> XVGGT:
+    """Build the matching model for a trained archive or plain state dict."""
+    version, state = _read_checkpoint(path)
+    model = XVGGT(version=version)
+    load_model_state(model, state)
+    return model
 
 
 def load_trained_weights(model: XVGGT, path: str | Path) -> None:
@@ -72,6 +87,6 @@ def initialize_from_vggt(model: XVGGT, path: str | Path) -> None:
             geo[key] = camera[key][..., :8]
         elif key == "embed_pose.weight":
             geo[key] = camera[key][:, :8]
-        elif not key.startswith("pose_branch.fc2."):
+        elif not key.startswith(("pose_branch.fc2.", "gsd_embedding.")):
             geo[key] = camera[key]
     load_model_state(model.geo_head, geo)

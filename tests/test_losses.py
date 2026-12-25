@@ -50,6 +50,57 @@ class TrainingLossTests(unittest.TestCase):
             point_confidence=torch.ones(images), geo_stages=(geo,), camera_uv=camera_uv, point_uv=dense_uv,
         )
 
+    def test_v2_supervises_final_centroid_shape_and_scale(self):
+        batch = replace(self.batch, satellite_gsd=torch.tensor([0.3, 0.4]))
+        last = replace(self.perfect.geo_transform, log_scale=torch.full((2, 1), 0.2))
+        shifts = torch.tensor([[0., 0.], [0., 0.], [0.3, 0.], [0.3, 0.]])
+        output = replace(self.perfect, version="v2", camera_uv=self.perfect.camera_uv + shifts,
+                         geo_stages=(self.perfect.geo_transform, last))
+        losses = compute_training_losses(output, batch)
+        factor = (IMAGE_SIZE - 1) / IMAGE_SIZE
+        # Four of the six unordered pairs differ by 0.3.
+        self.assertAlmostEqual(float(losses["loss_camera_centroid"]), 0.15 * factor, places=6)
+        self.assertAlmostEqual(float(losses["loss_camera_relative"]), 0.2 * factor, places=6)
+        self.assertAlmostEqual(float(losses["objective"]), 1 + 0.35 * factor, places=5)
+        moved = compute_training_losses(replace(output, camera_uv=output.camera_uv + 0.25), batch)
+        torch.testing.assert_close(losses["loss_camera_relative"], moved["loss_camera_relative"])
+        with self.assertRaisesRegex(ValueError, "versions"):
+            compute_training_losses(output, self.batch)
+
+    def test_v2_uses_frame_validity_and_balances_scenes(self):
+        valid = self.batch.depth_valid.clone()
+        valid[0, :3] = False
+        batch = replace(self.batch, satellite_gsd=torch.tensor([0.3, 0.4]), depth_valid=valid,
+                        dense_target_valid=torch.zeros_like(valid))
+        poses = self.perfect.camera_pose + torch.tensor([1., 0.])[:, None, None]
+        points = self.perfect.world_points + torch.tensor([0.2, 0.0, 0.0])[None, None, None, None] * (
+            torch.tensor([1., 0.])[:, None, None, None, None]
+        )
+        output = replace(self.perfect, version="v2", camera_pose_stages=(poses,), world_points=points)
+        losses = compute_training_losses(output, batch)
+        # One of five eligible frames has pose error. Each scene gets half the point weight.
+        self.assertAlmostEqual(float(losses["loss_camera"]), 2.5 / 5)
+        self.assertAlmostEqual(float(losses["loss_point_distance"]), 0.1, places=6)
+        self.assertEqual(float(losses["loss_dense_uv"]), 0.0)
+
+    def test_v2_normals_do_not_mix_views_and_gradients_reach_all_heads(self):
+        from xvggt.training.losses import _normal_loss
+        batch = replace(self.batch, satellite_gsd=torch.tensor([0.3, 0.4]))
+        model = tiny_model("v2")
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            output = model(batch.ground, batch.satellite, batch.satellite_gsd)
+        losses = compute_training_losses(output, batch)
+        losses["objective"].backward()
+        for name, param in model.named_parameters():
+            if param.requires_grad:
+                self.assertIsNotNone(param.grad, name)
+                self.assertTrue(torch.isfinite(param.grad).all(), name)
+        points = torch.rand_like(batch.points_camera0)
+        order = [2, 0, 3, 1]
+        first = _normal_loss(points, batch.points_camera0, batch.depth_valid, interior=True)
+        shuffled = _normal_loss(points[:, order], batch.points_camera0[:, order], batch.depth_valid[:, order], interior=True)
+        torch.testing.assert_close(first, shuffled)
+
     def test_weights_and_reductions(self):
         pose = self.perfect.camera_pose
         pose_error = pose.new_tensor((2, 2, 2, 1, 1, 1, 1, 0.5, 0.5))

@@ -157,8 +157,9 @@ class TrainingTests(unittest.TestCase):
         from xvggt.training_data import TrainingBatch
 
         class FixtureDataset(_Catalog):
-            def __init__(self, *, seed, **kwargs):
+            def __init__(self, *, seed, version, **kwargs):
                 self.seed = seed
+                self.version = version
 
             def dataset_at(self, index):
                 return ("satmegadepth", "satkitti")[index % 2]
@@ -178,10 +179,11 @@ class TrainingTests(unittest.TestCase):
                     points[..., 2], mask, mask, torch.eye(4)[:3].expand(1, views, 3, 4),
                     points, torch.ones(1), torch.tensor([[0., 0., 1., 1., 0., -1., 0.5, 0.5]]),
                     points[..., :2], mask, torch.full((1, views, 2), 0.5), torch.zeros(1, views), (plan,),
+                    satellite_gsd=torch.tensor([0.35]) if self.version == "v2" else None,
                 )
 
-        def make_model():
-            model = tiny_model()
+        def make_model(*, version):
+            model = tiny_model(version)
             # Force the check to exercise per-rank RNG restoration as well as the data cursor.
             model.register_forward_pre_hook(lambda _model, inputs: (inputs[0] * (0.9 + 0.1 * torch.rand(())), inputs[1]))
             return model
@@ -236,6 +238,11 @@ class TrainingTests(unittest.TestCase):
             with redirect_stderr(StringIO()), self.assertRaisesRegex(RuntimeError, "interrupted during validation"):
                 run("restart", ["--base-checkpoint", str(base)], RuntimeError("interrupted during validation"))
             self.assertFalse((root / "restart/epochs/epoch-0001").exists())
+            # A pre-versioned v1 run still resumes with the default CLI.
+            metadata = root / "restart/run.json"
+            legacy = json.loads(metadata.read_text())
+            del legacy["settings"]["model_version"]
+            metadata.write_text(json.dumps(legacy))
             run("restart", ["--resume", "--stop-after", "3"])
             self.assertTrue((root / "restart/epochs/epoch-0001/model.pt").is_file())
             with (root / "restart/steps.jsonl").open("ab") as stream:
@@ -275,6 +282,21 @@ class TrainingTests(unittest.TestCase):
             torch.testing.assert_close(first["optimizer"]["state"], second["optimizer"]["state"], atol=0, rtol=0)
             torch.testing.assert_close(first["model"], second["model"], atol=0, rtol=0)
             self.assertTrue(torch.equal(first["rng"][0]["cpu"], second["rng"][0]["cpu"]))
+
+            run("v2", ["--version", "v2", "--base-checkpoint", str(base), "--stop-after", "3"])
+            with redirect_stderr(StringIO()), self.assertRaisesRegex(ValueError, "model_version"):
+                run("v2", ["--resume"])
+            run("v2", ["--version", "v2", "--resume"])
+            state, rows = read_run("v2")
+            self.assertEqual(state["model_version"], "v2")
+            self.assertIn("loss_camera_relative", rows[-1]["losses"])
+            self.assertEqual([r["learning_rates"] for r in rows], [r["learning_rates"] for r in first_rows])
+            from xvggt.model.checkpoints import load_model
+            with patch("xvggt.model.checkpoints.XVGGT", tiny_model):
+                for name, version in (("straight", "v1"), ("v2", "v2")):
+                    loaded = load_model(root / name / "epochs/epoch-0003/model.pt")
+                    self.assertEqual(loaded.version, version)
+                    torch.testing.assert_close(loaded.state_dict(), (first if version == "v1" else state)["model"])
 
     def test_production_tensorboard_cadence(self):
         _train_module()

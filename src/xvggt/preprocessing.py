@@ -17,7 +17,16 @@ def prepare_ground_image(
     rgb: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray, target_hw: tuple[int, int],
     *, rng: np.random.Generator | None = None, horizontal_flip: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return aligned RGB, camera-Z depth, intrinsics, and valid-content mask.
+    """Return calibrated inputs without a sky mask."""
+    return prepare_ground_with_mask(rgb, depth, intrinsics, target_hw, rng=rng, horizontal_flip=horizontal_flip)[:4]
+
+
+def prepare_ground_with_mask(
+    rgb: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray, target_hw: tuple[int, int],
+    *, rng: np.random.Generator | None = None, horizontal_flip: bool = False,
+    non_sky: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    """Apply the same geometry to RGB, depth, intrinsics and optional non-sky evidence.
 
     A supplied generator enables the XView3R training crop and resize jitter.
     """
@@ -26,7 +35,11 @@ def prepare_ground_image(
     intrinsics = intrinsics.astype(np.float32, copy=True)
     if not np.isfinite(intrinsics).all() or min(intrinsics[0, 0], intrinsics[1, 1]) <= 0:
         raise ValueError("Ground intrinsics must be finite with positive focal lengths.")
+    if non_sky is not None and non_sky.shape != depth.shape:
+        raise ValueError("Ground image and sky mask dimensions disagree.")
     if horizontal_flip:
+        if non_sky is not None:
+            non_sky = non_sky[:, ::-1]
         rgb, depth = rgb[:, ::-1], depth[:, ::-1]
         intrinsics[0, 2] = rgb.shape[1] - 1 - intrinsics[0, 2]
 
@@ -42,6 +55,8 @@ def prepare_ground_image(
     height, width = 2 * half_hw
     rgb = rgb[top:top + height, left:left + width]
     depth = depth[top:top + height, left:left + width]
+    if non_sky is not None:
+        non_sky = non_sky[top:top + height, left:left + width]
     intrinsics[0, 2] -= left
     intrinsics[1, 2] -= top
 
@@ -53,6 +68,8 @@ def prepare_ground_image(
     resampling = Image.Resampling.LANCZOS if scale < 1.0 else Image.Resampling.BICUBIC
     rgb = np.asarray(Image.fromarray(rgb).resize(resized_wh, resample=resampling))
     depth = cv2.resize(depth, resized_wh, interpolation=cv2.INTER_NEAREST)
+    if non_sky is not None:
+        non_sky = cv2.resize(non_sky, resized_wh, interpolation=cv2.INTER_LINEAR)
     intrinsics[:2, 2] += 0.5
     intrinsics[:2] *= np.max(np.asarray(depth.shape) / (height, width))
     intrinsics[:2, 2] -= 0.5
@@ -68,4 +85,6 @@ def prepare_ground_image(
     intrinsics[1, 2] -= top
     content = np.ones(depth.shape, dtype=bool)
     pad = ((0, target_h - depth.shape[0]), (0, target_w - depth.shape[1]))
-    return np.pad(rgb, (*pad, (0, 0))), np.pad(depth, pad), intrinsics, np.pad(content, pad)
+    if non_sky is not None:
+        non_sky = np.pad(non_sky[top:top + target_h, left:left + target_w] > 0, pad)
+    return np.pad(rgb, (*pad, (0, 0))), np.pad(depth, pad), intrinsics, np.pad(content, pad), non_sky

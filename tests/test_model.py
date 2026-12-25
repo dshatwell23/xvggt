@@ -37,12 +37,12 @@ def tiny_aggregator(image_size):
     )
 
 
-def tiny_model():
+def tiny_model(version="v1"):
     with (
         patch.object(network, "JointAggregator", tiny_aggregator),
         patch.object(network, "DPTHead", partial(network.DPTHead, **POINT_HEAD)),
     ):
-        model = XVGGT(image_size=IMAGE_SIZE)
+        model = XVGGT(image_size=IMAGE_SIZE, version=version)
     # Untrained relu FOV outputs can be zero. Keep the fixture's cameras defined.
     with torch.no_grad():
         model.camera_head.pose_branch.fc2.bias[-2:].fill_(0.5)
@@ -181,6 +181,49 @@ class ModelTests(unittest.TestCase):
         torch.testing.assert_close(model.geo_head.pose_branch.fc1.weight, source["camera_head.pose_branch.fc1.weight"])
         torch.testing.assert_close(model.geo_head.pose_branch.fc2.weight, readout)
         torch.testing.assert_close(model.aggregator.sat_camera_token, satellite_token)
+
+    def test_versioned_inputs_and_refinement_gradients(self):
+        from xvggt.model.geo_head import camera_up_prior
+
+        ground = torch.rand(2, 4, 3, IMAGE_SIZE, IMAGE_SIZE)
+        satellite = torch.rand(2, 3, IMAGE_SIZE, IMAGE_SIZE)
+        gsd = torch.tensor([0.25, 0.5])
+        v1 = tiny_model().eval()
+        with torch.no_grad():
+            torch.testing.assert_close(v1(ground, satellite).camera_uv, v1(ground, satellite, gsd).camera_uv)
+        model = tiny_model("v2")
+        for invalid in (None, gsd[:1], -gsd, gsd * float("nan")):
+            with self.assertRaisesRegex(ValueError, "satellite_gsd"):
+                model(ground, satellite, invalid)
+        deltas = []
+        def capture(_module, _inputs, result):
+            result.retain_grad()
+            deltas.append(result)
+        hook = model.geo_head.pose_branch.register_forward_hook(capture)
+        output = model(ground, satellite, gsd)
+        hook.remove()
+        prior = camera_up_prior(output.world_to_camera)
+        self.assertFalse(prior.requires_grad)
+        for stage in output.geo_stages:
+            torch.testing.assert_close(stage.gravity, prior)
+        output.geo_transform.translation.sum().backward()
+        self.assertEqual(len(deltas), 4)
+        for delta in deltas:
+            torch.testing.assert_close(delta.grad[..., 6:], torch.ones_like(delta[..., 6:]))
+        self.assertGreater(model.geo_head.gsd_embedding[-1].weight.grad.abs().sum(), 0)
+
+    def test_plain_state_version_detection_and_mismatch(self):
+        from xvggt.model.checkpoints import load_model
+
+        with TemporaryDirectory() as folder, patch("xvggt.model.checkpoints.XVGGT", tiny_model):
+            path = Path(folder) / "model.pt"
+            for version in ("v1", "v2"):
+                state = tiny_model(version).state_dict()
+                torch.save(state, path)
+                self.assertEqual(load_model(path).version, version)
+            torch.save({"model": state, "model_version": "v1"}, path)
+            with self.assertRaisesRegex(ValueError, "model_version"):
+                load_model(path)
 
     @unittest.skipUnless(os.environ.get("XVGGT_LEGACY_ROOT"), "requires the CrossView3D/vggt reference checkout")
     def test_legacy_cpu_forward_with_same_small_weights(self):

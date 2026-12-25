@@ -44,7 +44,7 @@ def save_resume(directory: Path, model, optimizer, *, run_id: str, completed: in
     os.fsync(log.fileno())
     with (directory / ".resume.pt.tmp").open("wb") as stream:
         torch.save({
-            "version": 1, "run_id": run_id, "completed_updates": completed,
+            "version": 1, "model_version": model.version, "run_id": run_id, "completed_updates": completed,
             "next_example": next_example, "log_offset": log.tell(),
             "model": model.state_dict(), "optimizer": optimizer.state_dict(), "rng": rng,
         }, stream)
@@ -57,6 +57,8 @@ def load_resume(directory: Path, model, optimizer, *, run_id: str, offsets, worl
     state = torch.load(directory / "resume.pt", map_location="cpu", mmap=True, weights_only=True)
     if state["version"] != 1 or state["run_id"] != run_id:
         raise ValueError("The resume file does not belong to this training run.")
+    if state.get("model_version", "v1") != model.version:
+        raise ValueError("Resume checkpoint and requested model versions differ.")
     step = state["completed_updates"]
     if not 1 <= step < len(offsets) or state["next_example"] != offsets[step] or len(state["rng"]) != world:
         raise ValueError("Resume state has an inconsistent update, request cursor, or rank count.")
@@ -86,11 +88,11 @@ def publish_epoch(directory: Path, model, epoch: int, step: int, rows: list[dict
     target = epoch_directory(directory, epoch)
     target.parent.mkdir(exist_ok=True)
     checkpoint = str((target / "model.pt").relative_to(directory))
-    summary.update(epoch=epoch, completed_updates=step, weights=checkpoint)
+    summary.update(model_version=model.version, epoch=epoch, completed_updates=step, weights=checkpoint)
     with TemporaryDirectory(prefix=f".{target.name}-", dir=target.parent) as temporary:
         staged = Path(temporary) / target.name
         _write_reports(staged, rows, summary)
-        torch.save(model.state_dict(), staged / "model.pt")
+        torch.save({"model_version": model.version, "model": model.state_dict()}, staged / "model.pt")
         staged.rename(target)
 
 

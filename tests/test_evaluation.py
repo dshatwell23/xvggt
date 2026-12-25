@@ -36,6 +36,29 @@ class EvaluationTests(unittest.TestCase):
                 self.assertEqual(episodes[0].sequence_id, first)
                 self.assertTrue(all(len(episode.view_ids) == len(set(episode.view_ids)) == 16 for episode in episodes))
 
+    def test_v2_evaluation_supplies_resized_gsd_and_scores_without_sky_masks(self):
+        from test_model import IMAGE_SIZE, tiny_model
+
+        model = tiny_model("v2")
+        episode = load_validation_manifest(image_size=IMAGE_SIZE)[0]
+        views = len(episode.view_ids)
+        poses = torch.eye(4)[:3].repeat(1, views, 1, 1)
+        poses[0, :, 0, 3] = -torch.arange(views)
+        sample = EvaluationSample(
+            ground=torch.rand(1, views, 3, IMAGE_SIZE, IMAGE_SIZE),
+            satellite=torch.rand(1, 3, IMAGE_SIZE, IMAGE_SIZE),
+            world_to_camera_m=poses, world_points_m=torch.ones(1, views, IMAGE_SIZE, IMAGE_SIZE, 3),
+            depth_valid=torch.ones(1, views, IMAGE_SIZE, IMAGE_SIZE, dtype=torch.bool),
+            annotated_camera_xy_m=-poses[..., :2, 3], satellite_path="fixture.png",
+        )
+        with (patch("xvggt.evaluate.load_episode", return_value=sample),
+              patch.object(model, "forward", wraps=model.forward) as forward, redirect_stdout(StringIO())):
+            rows = evaluate_episodes(model, [episode], {episode.dataset: Path(".")}, device="cpu")
+        supplied = forward.call_args.kwargs["satellite_gsd"]
+        torch.testing.assert_close(supplied, torch.tensor([episode.crop.output_gsd_m_per_px]))
+        self.assertTrue(np.isfinite(rows[0]["camera_localization_m_mean"]))
+        self.assertTrue(model.training)
+
     def test_dense_keeps_full_off_crop_prediction_error(self):
         target = torch.tensor([[0.0, 0.25], [1.0, 1.0], [-0.01, 0.5]])
         predicted = torch.tensor([[-0.5, 0.25], [1.0, 1.0], [10.0, 10.0]])
@@ -137,7 +160,7 @@ class ValidationTests(unittest.TestCase):
         class Model(torch.nn.Module):
             image_size = side
 
-            def forward(self, ground, satellite):
+            def forward(self, ground, satellite, satellite_gsd=None):
                 return SimpleNamespace(camera_uv=torch.full((1, views, 2), 0.6))
 
         roots = {dataset: Path(dataset) for dataset in VALIDATION_SPLITS}

@@ -16,7 +16,7 @@ from torch import Tensor
 from .dataset_io import read_npz, retry_dataset_read
 from .geometry import SquareSatelliteCrop
 from .manifest import Episode
-from .preprocessing import prepare_ground_image
+from .preprocessing import prepare_ground_with_mask
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,7 @@ class GroundView:
     world_points_m: np.ndarray  # [H,W,3] ENU metres
     depth_valid: np.ndarray  # [H,W]
     content_valid: np.ndarray  # [H,W], true for pixels from the RGB raster
+    non_sky: np.ndarray | None = None  # [H,W], v2 projected supervision only
 
 
 @lru_cache(maxsize=8)
@@ -173,16 +174,23 @@ def _read_rgb(path: Path) -> np.ndarray:
         return np.asarray(image.convert("RGB"))
 
 
+@retry_dataset_read
+def _read_non_sky(path: Path) -> np.ndarray:
+    """SkySeg stores sky as 255. Retain soft evidence until after resizing."""
+    with Image.open(path) as image:
+        return 1.0 - np.asarray(image.convert("L"), dtype=np.float32) / 255.0
+
+
 def load_ground_view(
     rgb_path: Path, depth_path: Path, intrinsics: np.ndarray, rotation: np.ndarray, centre: np.ndarray,
     target_hw: tuple[int, int], *, rng: np.random.Generator | None = None,
-    horizontal_flip: bool = False,
+    horizontal_flip: bool = False, sky_path: Path | None = None,
 ) -> GroundView:
     """Read RGB/depth, apply calibrated image transforms, and unproject depth."""
     rgb = _read_rgb(rgb_path)
-    rgb, depth, k, content = prepare_ground_image(
+    rgb, depth, k, content, non_sky = prepare_ground_with_mask(
         rgb, _read_depth(depth_path), intrinsics, target_hw,
-        rng=rng, horizontal_flip=horizontal_flip,
+        rng=rng, horizontal_flip=horizontal_flip, non_sky=_read_non_sky(sky_path) if sky_path is not None else None,
     )
     if not np.isfinite(rotation).all() or not np.isfinite(centre).all():
         raise ValueError(f"Non-finite camera pose for {rgb_path}.")
@@ -195,7 +203,7 @@ def load_ground_view(
     world_points = np.stack((x, y, depth), axis=-1) @ rotation.T + centre
     valid = (depth > 0) & content
     world_points[~valid] = 0.0
-    return GroundView(rgb, depth, k, pose, world_points, valid, content)
+    return GroundView(rgb, depth, k, pose, world_points, valid, content, non_sky)
 
 
 def _ground_view(rgb_path: Path, depth_path: Path, frame: dict, intrinsics, size: int) -> GroundView:
